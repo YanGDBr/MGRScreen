@@ -52,8 +52,7 @@ public sealed class ScreenCaptureService : IDisposable
     public int MaxOutputHeight { get => _maxOutputHeight; set => _maxOutputHeight = value; }
 
     /// <summary>
-    /// Retângulo (em pixels do que está sendo capturado) a transmitir, ou null pra tudo. Só vale
-    /// com a conversão na GPU; no caminho de reserva em BGRA a tela inteira é enviada.
+    /// Retângulo (em pixels do que está sendo capturado) a transmitir, ou null pra tudo.
     /// </summary>
     public (int X, int Y, int Width, int Height)? CropRegion
     {
@@ -71,6 +70,13 @@ public sealed class ScreenCaptureService : IDisposable
     /// <summary>Se a conversão na GPU falhar nesta máquina, a captura volta a entregar BGRA no
     /// tamanho original (o caminho antigo) e avisa por aqui o motivo, uma vez.</summary>
     public event Action<string>? GpuConversionUnavailable;
+    public event Action<string>? Failed;
+
+    // A captura do Windows continua em D3D11. Em modo CPU, pula os shaders de cor e escala.
+    private volatile bool _useCpuConversion;
+    public bool UseCpuConversion { get => _useCpuConversion; set => _useCpuConversion = value; }
+    private readonly object _frameLock = new();
+    private bool _failed;
 
     private GpuNv12Converter? _converter;
     private bool _gpuConversionFailed;
@@ -82,8 +88,8 @@ public sealed class ScreenCaptureService : IDisposable
     private GraphicsCaptureSession? _session;
     private ID3D11Texture2D? _stagingTexture;
     private byte[]? _frameBuffer;
-    private int _stagingWidth;
-    private int _stagingHeight;
+    private int _poolWidth;
+    private int _poolHeight;
 
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private double _nextFrameTicks;
@@ -155,11 +161,15 @@ public sealed class ScreenCaptureService : IDisposable
         _d3dContext = _d3dDevice.ImmediateContext;
         var winrtDevice = Direct3D11Helpers.CreateDirect3DDeviceFromD3D11Device(_d3dDevice);
 
+        var size = item.Size;
+        _poolWidth = size.Width;
+        _poolHeight = size.Height;
+        _failed = false;
         _framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
             winrtDevice,
             DirectXPixelFormat.B8G8R8A8UIntNormalized,
             numberOfBuffers: 2,
-            item.Size);
+            size);
 
         _framePool.FrameArrived += OnFrameArrived;
 
@@ -192,6 +202,23 @@ public sealed class ScreenCaptureService : IDisposable
 
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
+        lock (_frameLock)
+        {
+            if (_failed || sender != _framePool) return;
+            try
+            {
+                ReadFrame(sender);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _failed = true;
+                Failed?.Invoke(ex.Message);
+            }
+        }
+    }
+
+    private void ReadFrame(Direct3D11CaptureFramePool sender)
+    {
         using var frame = sender.TryGetNextFrame();
         if (frame is null)
         {
@@ -216,14 +243,14 @@ public sealed class ScreenCaptureService : IDisposable
 
         var width = frame.ContentSize.Width;
         var height = frame.ContentSize.Height;
-        if (width <= 0 || height <= 0)
+        if (width < 2 || height < 2)
         {
             return;
         }
 
         // O monitor/janela pode ser redimensionado a qualquer momento — o frame pool precisa
         // ser recriado no novo tamanho, e a staging texture/buffer também.
-        if (width != _stagingWidth || height != _stagingHeight)
+        if (width != _poolWidth || height != _poolHeight)
         {
             sender.Recreate(
                 Direct3D11Helpers.CreateDirect3DDeviceFromD3D11Device(_d3dDevice!),
@@ -231,28 +258,25 @@ public sealed class ScreenCaptureService : IDisposable
                 2,
                 frame.ContentSize);
 
-            // Só o caminho BGRA (sem conversão na GPU) usa estes dois; são criados quando preciso.
-            _stagingTexture?.Dispose();
-            _stagingTexture = null;
-            _frameBuffer = null;
-            _stagingWidth = width;
-            _stagingHeight = height;
+            _poolWidth = width;
+            _poolHeight = height;
+            return; // A superfície anterior pode ser menor que o novo conteúdo.
         }
 
         using var sourceTexture = Direct3D11Helpers.GetTexture2DFromSurface(frame.Surface);
 
-        if (!_gpuConversionFailed)
+        int cropX = 0, cropY = 0, cropWidth = width, cropHeight = height;
+        if (CropRegion is { } crop)
         {
-            // Compartilhando só uma região: recorta dentro do que foi capturado (na GPU, de graça).
-            int cropX = 0, cropY = 0, cropWidth = width, cropHeight = height;
-            if (CropRegion is { } crop)
-            {
-                cropX = Math.Clamp(crop.X, 0, Math.Max(0, width - 2));
-                cropY = Math.Clamp(crop.Y, 0, Math.Max(0, height - 2));
-                cropWidth = Math.Clamp(crop.Width, 2, width - cropX);
-                cropHeight = Math.Clamp(crop.Height, 2, height - cropY);
-            }
+            // Nunca deslocar o recorte pra fora da área escolhida, nem se a resolução mudar.
+            if (crop.X < 0 || crop.Y < 0 || crop.Width < 2 || crop.Height < 2 ||
+                crop.X > width - crop.Width || crop.Y > height - crop.Height)
+                throw new InvalidOperationException("A região saiu da tela. Selecione novamente.");
+            (cropX, cropY, cropWidth, cropHeight) = crop;
+        }
 
+        if (!UseCpuConversion && !_gpuConversionFailed)
+        {
             var (outWidth, outHeight) = SessionSettings.ScaleToHeight(cropWidth, cropHeight, MaxOutputHeight);
             var converted = false;
             try
@@ -290,9 +314,17 @@ public sealed class ScreenCaptureService : IDisposable
             }
         }
 
-        _stagingTexture ??= CreateStagingTexture(width, height);
-        _frameBuffer ??= new byte[width * height * 4];
-        _d3dContext!.CopySubresourceRegion(_stagingTexture, 0, 0, 0, 0, sourceTexture, 0, null);
+        width = cropWidth;
+        height = cropHeight;
+        var staging = _stagingTexture?.Description;
+        if (staging is null || staging.Value.Width != width || staging.Value.Height != height)
+        {
+            _stagingTexture?.Dispose();
+            _stagingTexture = CreateStagingTexture(width, height);
+            _frameBuffer = new byte[checked(width * height * 4)];
+        }
+        var box = new Vortice.Mathematics.Box(cropX, cropY, 0, cropX + width, cropY + height, 1);
+        _d3dContext!.CopySubresourceRegion(_stagingTexture!, 0, 0, 0, 0, sourceTexture, 0, box);
 
         var mapped = _d3dContext.Map(_stagingTexture!, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
         try
@@ -345,14 +377,20 @@ public sealed class ScreenCaptureService : IDisposable
 
     public void Stop()
     {
+        // Espera a cópia em andamento e impede callbacks atrasados de usar texturas liberadas.
+        Direct3D11CaptureFramePool? pool;
+        lock (_frameLock)
+        {
+            pool = _framePool;
+            _framePool = null;
+        }
         _session?.Dispose();
         _session = null;
 
-        if (_framePool is not null)
+        if (pool is not null)
         {
-            _framePool.FrameArrived -= OnFrameArrived;
-            _framePool.Dispose();
-            _framePool = null;
+            pool.FrameArrived -= OnFrameArrived;
+            pool.Dispose();
         }
 
         _converter?.Dispose();
@@ -362,8 +400,6 @@ public sealed class ScreenCaptureService : IDisposable
         _stagingTexture?.Dispose();
         _stagingTexture = null;
         _frameBuffer = null;
-        _stagingWidth = 0;
-        _stagingHeight = 0;
         _pacedFps = 0;
 
         _d3dContext?.Dispose();

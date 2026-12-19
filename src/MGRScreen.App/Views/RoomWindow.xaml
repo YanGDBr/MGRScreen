@@ -253,6 +253,12 @@
                     </ComboBox>
                     <TextBlock Style="{StaticResource CaptionTextStyle}" Margin="0,8,0,0"
                                Text="Trocar a qualidade durante a transmissão vale na hora."/>
+                    <StackPanel x:Name="CompatibilityOptions" Margin="0,16,0,0">
+                        <TextBlock Text="MODO COMPATÍVEL" Style="{StaticResource SectionHeaderTextStyle}"/>
+                        <TextBlock Style="{StaticResource CaptionTextStyle}" Margin="0,6,0,6" TextWrapping="Wrap"
+                                   Text="Se a captura falhar, escolha abaixo um monitor inteiro para transmitir pela CPU em até 720p a 30 fps."/>
+                        <StackPanel x:Name="CompatibilityMonitors"/>
+                    </StackPanel>
                 </StackPanel>
             </Border>
         </Popup>

@@ -38,6 +38,8 @@ if (!serve)
     Check(!server.RequiresPassword, "Sala sem senha diz que exige senha.");
     await PasswordRoom();
     await OldServer();
+    await RetryJoin();
+    await StaticScreen();
 }
 using var publisher = new RoomClient();
 if (await publisher.ConnectAsync("127.0.0.1", controlPort, mediaPort, "publisher") is { } rejection)
@@ -141,6 +143,7 @@ while (true)
     break;
 }
 
+Check(publisher.ScreenFramesSent >= 12, "O envio da tela não foi registrado.");
 await RoomFeatures();
 
 var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -362,6 +365,90 @@ async Task<(TcpClient Client, string Nonce)> Challenge(int port)
     var challenge = RoomEnvelope.FromJsonBytes((await MessageFraming.ReadMessageAsync(client.GetStream(), token))!);
     Check(challenge.Kind == RoomMessageKind.JoinChallenge && challenge.Nonce is not null, "Sala com senha não desafiou o cliente v3.");
     return (client, challenge.Nonce!);
+}
+
+async Task RetryJoin()
+{
+    using var client = new RoomClient();
+    using var silent = new TcpListener(IPAddress.Loopback, 0);
+    silent.Start();
+    var silentPort = ((IPEndPoint)silent.LocalEndpoint).Port;
+    var joining = client.ConnectAsync("127.0.0.1", silentPort, mediaPort, "teste");
+    using var control = await silent.AcceptTcpClientAsync(token);
+    await MessageFraming.ReadMessageAsync(control.GetStream(), token);
+    try
+    {
+        await joining.WaitAsync(token);
+        throw new Exception("A sala sem resposta passou pelo handshake.");
+    }
+    catch (TimeoutException ex)
+    {
+        Check(ex.Message.Contains($"controle (TCP {silentPort})"), "Timeout sem identificação do controle.");
+    }
+    Check(await control.GetStream().ReadAsync(new byte[1], token) == 0, "Controle ficou aberto após o timeout.");
+
+    var closedPort = FreePort();
+    try
+    {
+        await client.ConnectAsync("127.0.0.1", controlPort, closedPort, "teste");
+        throw new Exception("Entrou na sala sem mídia.");
+    }
+    catch (IOException ex)
+    {
+        Check(ex.Message.Contains($"mídia (TCP {closedPort})"), "Falha de mídia sem identificação da porta.");
+    }
+    Check(client.Participants.Count == 0 && client.ParticipantId == 0, "A tentativa anterior deixou dados de sessão.");
+    await WaitUntil(() => server.ParticipantCount == 0);
+    Check(await client.ConnectAsync("127.0.0.1", controlPort, mediaPort, "teste") is null,
+        "Não conseguiu entrar após falhas de controle e mídia.");
+    Console.WriteLine("Timeout de controle, falha de mídia, limpeza e nova tentativa OK.");
+}
+
+async Task StaticScreen()
+{
+    foreach (var format in new[] { FramePixelFormat.Nv12, FramePixelFormat.Bgra })
+    {
+        var settings = new SessionSettings
+        {
+            Width = 1366, Height = 768, OutputWidth = 1280, OutputHeight = 720,
+            Fps = 30, InputFormat = format, VideoEncoder = "libx264", VideoBitrateKbps = 4000,
+        };
+        using var original = new FfmpegEncoder(settings, ffmpeg);
+        var frame = new byte[FrameLayout.ByteCount(format, settings.Width, settings.Height)];
+        Array.Fill(frame, (byte)128);
+        original.SubmitFrame(frame);
+        Array.Clear(frame);
+        var copy = original.CopyLatestFrame();
+        Check(copy?.Length == frame.Length && copy[0] == 128, "A imagem reutilizada alterou o quadro salvo.");
+        using var sender = new RoomClient();
+        using var receiver = new RoomClient();
+        Check(await sender.ConnectAsync("127.0.0.1", controlPort, mediaPort, "tela") is null, "Falha no emissor.");
+        Check(await receiver.ConnectAsync("127.0.0.1", controlPort, mediaPort, "receptor") is null, "Falha no receptor.");
+        var info = new StreamInfo { Width = 1280, Height = 720, Fps = 30, Generation = 789 };
+        using var decoder = new FfmpegDecoder(info.Width, info.Height, ffmpeg, useHardwareDecode: false);
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        decoder.FrameDecoded += image =>
+        {
+            if (image.Data[0] is > 110 and < 150) ready.TrySetResult();
+        };
+        decoder.FfmpegLogLine += Console.WriteLine;
+        decoder.Start();
+        receiver.VideoChunkReceived += (id, kind, data) =>
+        {
+            if (id == sender.ParticipantId && kind == StreamKind.Screen) decoder.SubmitChunk(data);
+        };
+        await sender.AnnounceStreamStartedAsync(info);
+        using var cpu = new FfmpegEncoder(settings, ffmpeg);
+        cpu.EncodedChunkReady += (data, pts) => sender.SendVideoChunk(data, pts, info);
+        cpu.FfmpegLogLine += Console.WriteLine;
+        cpu.StartToStream();
+        await Task.Delay(100, token);
+        Check(cpu.OutputFrames == 0, "Encoder gerou vídeo sem entrada.");
+        cpu.SubmitFrame(copy!);
+        await ready.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        Check(cpu.OutputFrames > 0 && cpu.FramesSubmitted == 1, "Tela parada não gerou H.264.");
+    }
+    Console.WriteLine("Tela parada em NV12 e BGRA, conversão para 720p em CPU, envio e decodificação OK.");
 }
 
 // Cliente novo num anfitrião 1.0.x (imitado aqui: ele só aceita ProtocolVersion == 2 e responde 2).

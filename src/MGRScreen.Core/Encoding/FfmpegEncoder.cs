@@ -31,9 +31,11 @@ public sealed class FfmpegEncoder : IDisposable
     /// pra um encoder mais seguro — sem isso o sintoma pro espectador é só "tela preta".</summary>
     public event Action<int>? Exited;
 
-    /// <summary>Fica true no primeiro byte que sai do encoder. Se continuar false depois de
-    /// alguns segundos transmitindo, alguma coisa está errada no encode.</summary>
-    public bool HasProducedOutput { get; private set; }
+    /// <summary>Conta somente quadros H.264 completos, não escritas no pipe ou fragmentos.</summary>
+    public long OutputFrames => Interlocked.Read(ref _outputFrames);
+    private long _outputFrames;
+    public bool HasProducedOutput => OutputFrames > 0;
+    public string VideoEncoder => _settings.VideoEncoder;
 
     /// <summary>Resolução com que este encoder foi criado — a captura precisa continuar
     /// entregando exatamente esse tamanho, senão o stream cru sai desalinhado.</summary>
@@ -64,8 +66,7 @@ public sealed class FfmpegEncoder : IDisposable
     /// <summary>Frames que a captura entregou (pode ser maior que o alvo — o excedente é descartado).</summary>
     public long FramesSubmitted => Interlocked.Read(ref _framesSubmitted);
 
-    /// <summary>Frames realmente escritos no ffmpeg. É ESTE o número que corresponde ao que os
-    /// espectadores recebem — se estiver bem abaixo do alvo, a máquina não está dando conta.</summary>
+    /// <summary>Frames escritos no stdin do FFmpeg, incluindo repetições da imagem parada.</summary>
     public long FramesEncoded => Interlocked.Read(ref _framesEncoded);
 
     public FfmpegEncoder(SessionSettings settings, string ffmpegPath)
@@ -240,6 +241,16 @@ public sealed class FfmpegEncoder : IDisposable
         }
     }
 
+    /// <summary>Permite reiniciar em CPU mesmo se a tela estiver parada e não chegar outro quadro.</summary>
+    public byte[]? CopyLatestFrame()
+    {
+        lock (_sync)
+        {
+            var latest = _pendingIndex >= 0 ? _buffers[_pendingIndex] : _lastWritten;
+            return latest?.ToArray();
+        }
+    }
+
     /// <summary>
     /// Escreve cada frame no ffmpeg assim que ele chega da captura — é a captura que dita o ritmo.
     ///
@@ -275,8 +286,9 @@ public sealed class FfmpegEncoder : IDisposable
             while (!token.IsCancellationRequested)
             {
                 var untilRepeat = nextDue - clock.Elapsed + (idle ? TimeSpan.Zero : interval * 0.5);
-                var signaled = await _frameSignal.WaitAsync(
-                    untilRepeat > TimeSpan.Zero ? untilRepeat : TimeSpan.Zero, token);
+                var signaled = await _frameSignal.WaitAsync(_lastWritten is null
+                    ? Timeout.InfiniteTimeSpan
+                    : untilRepeat > TimeSpan.Zero ? untilRepeat : TimeSpan.Zero, token);
 
                 if (signaled)
                 {
@@ -356,12 +368,11 @@ public sealed class FfmpegEncoder : IDisposable
                     break;
                 }
 
-                HasProducedOutput = true;
-
                 accessUnits.Append(buffer.AsSpan(0, read), frame =>
                 {
                     if (!_frameTimes!.Reader.TryRead(out var pts))
                         throw new InvalidDataException("Encoder produziu um frame sem timestamp.");
+                    Interlocked.Increment(ref _outputFrames);
                     EncodedChunkReady?.Invoke(frame, pts);
                 });
             }
@@ -400,9 +411,16 @@ public sealed class FfmpegEncoder : IDisposable
         }
     }
 
-    public void Stop()
+    public void Stop(bool abort = false)
     {
         _cts?.Cancel();
+
+        // Se o driver parou de consumir stdin, fechar o pipe pode bloquear a interface.
+        if (abort && _process is { HasExited: false })
+        {
+            try { _process.Kill(); }
+            catch (InvalidOperationException) { }
+        }
 
         try
         {

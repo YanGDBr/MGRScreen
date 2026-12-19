@@ -64,7 +64,7 @@ public partial class RoomWindow : Window
     private int _encodeHeight;
     private FramePixelFormat _encodeFormat;
     private int _screenRestartPending;
-    private FfmpegEncoder? _encoder;
+    private volatile FfmpegEncoder? _encoder;
 
     // ConcurrentDictionary e não Dictionary: a thread de rede lê isto a cada chunk recebido
     // enquanto a thread de UI adiciona/remove tiles. Com Dictionary comum essa corrida pode
@@ -81,11 +81,16 @@ public partial class RoomWindow : Window
     /// </summary>
     private static int TileKey(int participantId, StreamKind kind) => (participantId * 2) + (int)kind;
 
-    private string _ffmpegPath = "ffmpeg.exe";
+    private readonly string _ffmpegPath = FfmpegLocator.FindFfmpegExecutable();
     private string _bestEncoder = "libx264";
     private bool _encoderFallbackUsed;
     private bool _isSharing;
-    private bool _waitingForFirstFrame;
+    private volatile bool _waitingForFirstFrame;
+    private int _captureId;
+    private long? _waitingSince;
+    private long _lastOutputTick;
+    private long _sentAtStart;
+    private bool _loggedSend;
     private int _blackFrameSeconds;
     private long _lastBlackCheckTick;
     private volatile bool _lastCapturedFrameWasBlack;
@@ -145,17 +150,38 @@ public partial class RoomWindow : Window
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        SetShareEnabled(false);
         _statsTimer.Tick += OnStatsTick;
         _statsTimer.Start();
 
         RestorePreferences();
-        _audioMixer.Start();
+        try
+        {
+            _audioMixer.Start();
+        }
+        catch (Exception ex) when (ex is NAudio.MmException or InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            Diagnose($"Saída de áudio indisponível. {ex.Message}");
+            ShowToast("Não consegui abrir a saída de som. Você pode entrar e compartilhar sem ouvir a sala.", "");
+        }
 
         // Põe os frames na tela no ritmo do monitor (ver OnCompositionRendering).
         CompositionTarget.Rendering += OnCompositionRendering;
 
         _capture.GpuConversionUnavailable += reason => Dispatcher.BeginInvoke(() =>
-            StatusText.Text = $"Conversão de vídeo na placa indisponível ({reason}); usando o processador.");
+        {
+            Diagnose($"Conversão na GPU falhou. {reason}");
+            StatusText.Text = "Conversão de vídeo na placa indisponível. Usando o processador.";
+        });
+        _capture.Failed += reason =>
+        {
+            var id = Volatile.Read(ref _captureId);
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (id == _captureId) FailSharing($"Erro na captura da tela. {reason}");
+            });
+        };
+        _audioCapture.Notice += message => Dispatcher.BeginInvoke(() => StatusText.Text = message);
 
         _camera.FrameCaptured += OnCameraFrame;
         _camera.Failed += message => Dispatcher.BeginInvoke(() =>
@@ -179,15 +205,16 @@ public partial class RoomWindow : Window
         }
         catch (Exception ex)
         {
+            if (_shuttingDown) return;
+            Diagnose($"Entrada falhou. {ex.Message}");
             StatusText.Text = $"Não consegui conectar em {_hostAddress}: {ex.Message}";
-            ShareButton.IsEnabled = false;
             return;
         }
 
+        if (_shuttingDown) return;
         if (rejection is not null)
         {
             StatusText.Text = rejection;
-            ShareButton.IsEnabled = false;
             return;
         }
 
@@ -207,9 +234,12 @@ public partial class RoomWindow : Window
         _settings.LastRoomHost = _ownedServer is not null ? "sua sala" : _roomLabel;
         _settings.Save();
 
-        _ffmpegPath = FfmpegLocator.FindFfmpegExecutable();
+        Diagnose("Controle e mídia conectados.");
+        SetShareEnabled(true);
         _bestEncoder = await FfmpegLocator.DetectBestVideoEncoderAsync(_ffmpegPath);
-        StatusText.Text = $"Conectado. Encoder de vídeo: {_bestEncoder}.";
+        if (_shuttingDown) return;
+        if (!_isSharing && ShareButton.IsEnabled && !_reconnecting)
+            StatusText.Text = $"Conectado. Encoder de vídeo: {(PreferCpu ? "libx264" : _bestEncoder)}.";
         CameraButton.IsEnabled = true;
     }
 
@@ -286,6 +316,7 @@ public partial class RoomWindow : Window
         }
 
         _reconnecting = true;
+        Diagnose(reason);
         _reconnectCts = new CancellationTokenSource();
         _ = ReconnectLoopAsync(reason, _reconnectCts.Token);
     }
@@ -321,15 +352,19 @@ public partial class RoomWindow : Window
             try
             {
                 rejection = await client.ConnectAsync(
-                    _hostAddress, MainWindow.ControlPort, MainWindow.MediaPort, _nickname, _password);
+                    _hostAddress, MainWindow.ControlPort, MainWindow.MediaPort, _nickname, _password, token);
             }
-            catch (Exception ex) when (ex is SocketException or IOException or InvalidDataException)
+            catch (Exception ex) when (ex is SocketException or IOException or InvalidDataException
+                or TimeoutException or OperationCanceledException or ObjectDisposedException or System.Text.Json.JsonException)
             {
                 client.Disconnect();
+                if (token.IsCancellationRequested) return;
+                reason = ex.Message;
+                Diagnose($"Reconexão falhou. {reason}");
                 continue;
             }
 
-            if (rejection is not null)
+            if (rejection is not null || token.IsCancellationRequested)
             {
                 client.Disconnect();
                 continue;
@@ -348,7 +383,11 @@ public partial class RoomWindow : Window
                 await _client.AnnounceStreamStartedAsync(_myCameraInfo);
             }
 
+            if (client.HasEnded || token.IsCancellationRequested) continue;
+            _sentAtStart = 0;
+            _loggedSend = false;
             ReconnectBanner.Visibility = Visibility.Collapsed;
+            Diagnose("Reconectado.");
             StatusText.Text = "Reconectado.";
             OnRoomFeaturesChanged();
             UpdateParticipantsLabel();
@@ -415,6 +454,33 @@ public partial class RoomWindow : Window
 
     // ---------------------------------------------------------------- compartilhar minha tela
 
+    private static void Diagnose(string message)
+    {
+        try
+        {
+            var file = new FileInfo(Path.Combine(Path.GetTempPath(), "mgrscreen_diagnostico.log"));
+            var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}\n";
+            if (file.Exists && file.Length > 256 * 1024)
+                File.WriteAllText(file.FullName, line);
+            else
+                File.AppendAllText(file.FullName, line);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    private void SetShareEnabled(bool enabled)
+    {
+        ShareButton.IsEnabled = ShareAgainButton.IsEnabled = ShareRegionButton.IsEnabled = enabled;
+    }
+
+    private void FailSharing(string message)
+    {
+        StopSharing();
+        Diagnose(message);
+        StatusText.Text = message;
+        ShowToast(message, "");
+    }
+
     private async void OnShareClick(object sender, RoutedEventArgs e)
     {
         _capture.CropRegion = null;
@@ -429,58 +495,64 @@ public partial class RoomWindow : Window
         var monitor = _settings.LastMonitorDeviceName;
         StatusText.Text = "Compartilhando o mesmo monitor da última vez...";
 
-        var started = await StartCaptureAsync(() => _capture.StartForMonitorAsync(monitor));
-        if (!started)
-        {
-            StatusText.Text = "Aquele monitor não está mais conectado — escolha outra tela.";
-            UpdateShareAgainButton();
-        }
+        await StartCaptureAsync(() => _capture.StartForMonitorAsync(monitor));
     }
 
     private async Task<bool> StartCaptureAsync(Func<Task<bool>> start)
     {
-        ShareButton.IsEnabled = false;
-        ShareAgainButton.IsEnabled = false;
+        SetShareEnabled(false);
+        var id = Interlocked.Increment(ref _captureId);
 
         try
         {
             _capture.TargetFps = QualityCombo.SelectedIndex is 1 or 2 ? 60 : 30;
             _capture.MaxOutputHeight = SelectedMaxHeight;
+            _capture.UseCpuConversion = PreferCpu;
             _capture.FrameCaptured += OnLocalFrameCaptured;
             _waitingForFirstFrame = true;
 
             var started = await start();
+            if (_shuttingDown || id != _captureId)
+            {
+                if (_shuttingDown) _capture.Stop();
+                return false;
+            }
             if (!started)
             {
                 _capture.FrameCaptured -= OnLocalFrameCaptured;
                 _waitingForFirstFrame = false;
                 StatusText.Text = "Nenhuma tela selecionada.";
-                ShareButton.IsEnabled = true;
-                ShareAgainButton.IsEnabled = true;
+                SetShareEnabled(true);
+                UpdateShareAgainButton();
                 return false;
             }
 
             // Só dá pra oferecer "de novo" quando foi um monitor identificável.
-            _settings.LastMonitorDeviceName = _capture.LastMonitorDeviceName ?? "";
+            _settings.LastMonitorDeviceName = _compatibilityCapture is null ? _capture.LastMonitorDeviceName ?? "" : "";
             _settings.AudioModeIndex = AudioModeCombo.SelectedIndex;
             _settings.Save();
 
-            StatusText.Text = "Iniciando transmissão...";
+            if (!_isSharing)
+            {
+                _waitingSince = Environment.TickCount64;
+                StatusText.Text = "Aguardando a primeira imagem do Windows...";
+                Diagnose(_compatibilityCapture is null ? $"Captura do Windows iniciada. Conversão na CPU = {PreferCpu}."
+                    : "Captura em modo compatível iniciada.");
+            }
             return true;
         }
         catch (Exception ex)
         {
-            _capture.FrameCaptured -= OnLocalFrameCaptured;
-            _waitingForFirstFrame = false;
-            StatusText.Text = $"Erro ao iniciar captura: {ex.Message}";
-            ShareButton.IsEnabled = true;
-            ShareAgainButton.IsEnabled = true;
+            if (!_shuttingDown && id == _captureId)
+                FailSharing($"Erro ao iniciar captura. {ex.Message}");
             return false;
         }
     }
 
     private void OnLocalFrameCaptured(CapturedFrame frame)
     {
+        Volatile.Write(ref _lastCaptureTick, Environment.TickCount64);
+
         // A captura normalmente já entrega NV12 reduzido na GPU; o tamanho original vem à parte.
         var sourceWidth = frame.SourceWidth > 0 ? frame.SourceWidth : frame.Width;
         var sourceHeight = frame.SourceHeight > 0 ? frame.SourceHeight : frame.Height;
@@ -499,7 +571,17 @@ public partial class RoomWindow : Window
         if (_waitingForFirstFrame)
         {
             _waitingForFirstFrame = false;
-            Dispatcher.BeginInvoke(() => BeginStreaming(width, height, format, sourceWidth, sourceHeight));
+            // O Windows pode não enviar outro quadro até a imagem mudar. A captura reutiliza
+            // este buffer, então a primeira imagem precisa sobreviver à troca para a UI.
+            var id = Volatile.Read(ref _captureId);
+            var first = frame.Data.ToArray();
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_shuttingDown || id != _captureId) return;
+                _waitingSince = null;
+                BeginStreaming(width, height, format, sourceWidth, sourceHeight, first);
+            });
+            return;
         }
 
         var encoder = _encoder;
@@ -515,7 +597,13 @@ public partial class RoomWindow : Window
             {
                 if (Interlocked.Exchange(ref _screenRestartPending, 1) == 0)
                 {
-                    Dispatcher.BeginInvoke(() => RestartStreamingForNewSize(width, height, format, sourceWidth, sourceHeight));
+                    var first = frame.Data.ToArray();
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        Interlocked.Exchange(ref _screenRestartPending, 0);
+                        if (_encoder == encoder)
+                            RestartStreamingForNewSize(width, height, format, sourceWidth, sourceHeight, first);
+                    });
                 }
                 return;
             }
@@ -579,7 +667,8 @@ public partial class RoomWindow : Window
 
     /// <param name="width">Tamanho dos frames que a captura entrega ao encoder.</param>
     /// <param name="sourceWidth">Tamanho original da tela/janela capturada.</param>
-    private void BeginStreaming(int width, int height, FramePixelFormat format, int sourceWidth, int sourceHeight)
+    private void BeginStreaming(int width, int height, FramePixelFormat format, int sourceWidth, int sourceHeight,
+        byte[]? first = null)
     {
         _captureWidth = sourceWidth;
         _captureHeight = sourceHeight;
@@ -612,15 +701,33 @@ public partial class RoomWindow : Window
             OutputHeight = outHeight,
             Fps = fps,
             VideoBitrateKbps = bitrate,
-            VideoEncoder = _encoderFallbackUsed || PreferCpu ? "libx264" : _bestEncoder,
+            VideoEncoder = _encoderFallbackUsed || PreferCpu || _compatibilityCapture is not null ? "libx264" : _bestEncoder,
         };
 
-        var hasAudio = _isSharing || StartAudioCapture();
+        var encoder = new FfmpegEncoder(settings, _ffmpegPath);
+        encoder.FfmpegLogLine += line => Dispatcher.BeginInvoke(() =>
+        {
+            if (_encoder != encoder) return;
+            Diagnose($"FFmpeg {line}");
+            StatusText.Text = $"[ffmpeg] {line}";
+        });
+        encoder.Exited += code => Dispatcher.BeginInvoke(() =>
+        {
+            if (_encoder == encoder) OnEncoderFailed(encoder, $"encerrou com código {code}");
+        });
+        try
+        {
+            encoder.StartToStream();
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
+        {
+            encoder.Dispose();
+            FailSharing($"Não consegui iniciar o FFmpeg. {ex.Message}");
+            return;
+        }
 
-        _encoder = new FfmpegEncoder(settings, _ffmpegPath);
-        _encoder.FfmpegLogLine += line => Dispatcher.BeginInvoke(() => StatusText.Text = $"[ffmpeg] {line}");
-        _encoder.Exited += code => Dispatcher.BeginInvoke(() => OnEncoderExited(code));
-        _encoder.StartToStream();
+        Diagnose($"Entrada {width}x{height} {format}. Iniciando {settings.VideoEncoder}.");
+        var hasAudio = _isSharing ? _myStreamInfo?.HasAudio == true : StartAudioCapture();
 
         _myStreamInfo = new StreamInfo
         {
@@ -634,13 +741,21 @@ public partial class RoomWindow : Window
         };
 
         var screenInfo = _myStreamInfo;
-        _encoder.EncodedChunkReady += (frame, pts) => _client.SendVideoChunk(frame, pts, screenInfo);
-        _encoder.EncodedChunkReady += (frame, _) => RecordLocalChunk(frame);
+        encoder.EncodedChunkReady += (frame, pts) =>
+        {
+            if (_encoder != encoder) return;
+            _client.SendVideoChunk(frame, pts, screenInfo);
+            RecordLocalChunk(frame);
+        };
         _ = _client.AnnounceStreamStartedAsync(_myStreamInfo);
 
         _isSharing = true;
         _blackFrameSeconds = 0;
+        _lastCapturedFrameWasBlack = false;
+        _lastOutputTick = Environment.TickCount64;
         _lastFramesEncoded = 0;
+        _sentAtStart = _client.ScreenFramesSent;
+        _loggedSend = false;
         ShareButton.Visibility = Visibility.Collapsed;
         ShareAgainButton.Visibility = Visibility.Collapsed;
         StopShareButton.Visibility = Visibility.Visible;
@@ -651,14 +766,21 @@ public partial class RoomWindow : Window
             AddTile(LocalTileId, LocalTileId, StreamKind.Screen, $"{_nickname} (você)", width, height, info: null);
         }
 
+        Diagnose($"Transmissão {outWidth}x{outHeight} {fps} fps, áudio = {hasAudio}.");
+        _encoder = encoder;
+        if (first is not null)
+        {
+            encoder.SubmitFrame(first);
+            _lastCapturedFrameWasBlack = IsMostlyBlack(first, width, height, format);
+            if (!_backgroundMode && _tiles.TryGetValue(LocalTileId, out var tile))
+                PushFrameToTile(tile, first, width, height, format);
+        }
         UpdateParticipantsLabel();
         StatusText.Text = outWidth == sourceWidth && outHeight == sourceHeight
             ? $"Compartilhando {sourceWidth}x{sourceHeight} a {fps} fps."
             : $"Compartilhando {sourceWidth}x{sourceHeight} reduzido para {outWidth}x{outHeight} a {fps} fps.";
     }
 
-    /// <summary>A tela mudou de tamanho no meio da transmissão: recria o encoder no novo tamanho
-    /// e reavisa a sala pra que todo mundo recrie o decoder na resolução certa.</summary>
     /// <summary>Reinicia o encoder com o preset escolhido agora, sem parar a captura.</summary>
     private void RestartStreamingWithCurrentQuality()
     {
@@ -673,6 +795,7 @@ public partial class RoomWindow : Window
         _capture.TargetFps = QualityCombo.SelectedIndex is 1 or 2 ? 60 : 30;
         _capture.MaxOutputHeight = SelectedMaxHeight;
 
+        var first = _encoder?.CopyLatestFrame();
         _encoder?.Stop();
         _encoder = null;
 
@@ -680,20 +803,19 @@ public partial class RoomWindow : Window
 
         if (_encodeFormat == FramePixelFormat.Bgra)
         {
-            BeginStreaming(_captureWidth, _captureHeight, _encodeFormat, _captureWidth, _captureHeight);
+            BeginStreaming(_captureWidth, _captureHeight, _encodeFormat, _captureWidth, _captureHeight, first);
         }
         else
         {
             // O tamanho que a captura vai passar a entregar com o novo teto de altura.
             var (width, height) = SessionSettings.ScaleToHeight(_captureWidth, _captureHeight, SelectedMaxHeight);
-            BeginStreaming(width, height, _encodeFormat, _captureWidth, _captureHeight);
+            BeginStreaming(width, height, _encodeFormat, _captureWidth, _captureHeight,
+                width == _encodeWidth && height == _encodeHeight ? first : null);
         }
     }
 
-    private void RestartStreamingForNewSize(int width, int height, FramePixelFormat format, int sourceWidth, int sourceHeight)
+    private void RestartStreamingForNewSize(int width, int height, FramePixelFormat format, int sourceWidth, int sourceHeight, byte[] first)
     {
-        Interlocked.Exchange(ref _screenRestartPending, 0);
-
         if (!_isSharing)
         {
             return;
@@ -705,32 +827,30 @@ public partial class RoomWindow : Window
         _encoder = null;
 
         RemoveTile(LocalTileId);
-        BeginStreaming(width, height, format, sourceWidth, sourceHeight);
+        BeginStreaming(width, height, format, sourceWidth, sourceHeight, first);
     }
 
-    private void OnEncoderExited(int exitCode)
+    private void OnEncoderFailed(FfmpegEncoder encoder, string reason)
     {
-        if (!_isSharing)
+        if (!_isSharing || encoder != _encoder)
         {
             return;
         }
 
-        if (!_encoderFallbackUsed && _bestEncoder != "libx264")
+        var message = $"O encoder {encoder.VideoEncoder} {reason}.";
+        var first = encoder.CopyLatestFrame();
+        _encoder = null;
+        encoder.Stop(abort: true);
+        if (encoder.VideoEncoder != "libx264")
         {
-            // O encoder de hardware aparecia na lista do ffmpeg mas não funcionou de verdade
-            // (driver, placa ocupada, etc). Sem este fallback o sintoma pro resto da sala é
-            // apenas "tela preta", sem nenhuma pista do motivo.
             _encoderFallbackUsed = true;
-            StatusText.Text = $"O encoder {_bestEncoder} falhou (código {exitCode}). Tentando de novo com libx264 (CPU)...";
-            _encoder?.Stop();
-            _encoder = null;
-            RemoveTile(LocalTileId);
-            BeginStreaming(_encodeWidth, _encodeHeight, _encodeFormat, _captureWidth, _captureHeight);
+            Diagnose(message);
+            ShowToast($"{message} Tentando pelo processador.", "");
+            BeginStreaming(_encodeWidth, _encodeHeight, _encodeFormat, _captureWidth, _captureHeight, first);
             return;
         }
 
-        StatusText.Text = $"O ffmpeg encerrou inesperadamente (código {exitCode}). Transmissão interrompida.";
-        StopSharing();
+        FailSharing($"{message} Transmissão interrompida. Consulte %TEMP%\\mgrscreen_diagnostico.log.");
     }
 
     private bool StartAudioCapture()
@@ -756,7 +876,6 @@ public partial class RoomWindow : Window
         try
         {
             _audioCapture.AudioCaptured += OnLocalAudioCaptured;
-            _audioCapture.Notice += message => Dispatcher.BeginInvoke(() => StatusText.Text = message);
             _audioCapture.Start(mode, targetPid);
 
             AudioModeCombo.IsEnabled = false;
@@ -765,6 +884,7 @@ public partial class RoomWindow : Window
         }
         catch (Exception ex)
         {
+            Diagnose($"Falha ao iniciar áudio. {ex.Message}");
             StatusText.Text = $"Áudio não pôde ser capturado: {ex.Message}";
             return false;
         }
@@ -800,14 +920,25 @@ public partial class RoomWindow : Window
 
     private void StopSharing()
     {
-        if (!_isSharing)
-        {
-            return;
-        }
-
+        var wasSharing = _isSharing;
+        if (wasSharing)
+            Diagnose($"Fim da transmissão. Quadros de tela escritos no TCP nesta conexão = {_client.ScreenFramesSent - _sentAtStart}.");
         _isSharing = false;
+        _waitingForFirstFrame = false;
+        _waitingSince = null;
+        _myStreamInfo = null;
         _capture.FrameCaptured -= OnLocalFrameCaptured;
         _capture.Stop();
+        if (_compatibilityCapture is not null)
+            QualityCombo.SelectedIndex = _settings.QualityIndex;
+        lock (_compatibilityLock)
+        {
+            _compatibilityCapture?.Cancel();
+            _compatibilityCapture?.Dispose();
+            _compatibilityCapture = null;
+        }
+        QualityCombo.IsEnabled = true;
+        Interlocked.Increment(ref _captureId);
 
         _audioCapture.AudioCaptured -= OnLocalAudioCaptured;
         _audioCapture.Stop();
@@ -817,16 +948,17 @@ public partial class RoomWindow : Window
         _encoder?.Stop();
         _encoder = null;
 
-        _ = _client.AnnounceStreamStoppedAsync();
+        if (wasSharing)
+            _ = _client.AnnounceStreamStoppedAsync();
 
         RemoveTile(LocalTileId);
 
         ShareButton.Visibility = Visibility.Visible;
-        ShareButton.IsEnabled = true;
-        ShareAgainButton.IsEnabled = true;
+        SetShareEnabled(true);
         StopShareButton.Visibility = Visibility.Collapsed;
         UpdateShareAgainButton();
         UpdateParticipantsLabel();
+        ConnectionInfoText.Text = "";
         StatusText.Text = "Você parou de compartilhar.";
     }
 
@@ -1227,6 +1359,7 @@ public partial class RoomWindow : Window
 
         QualityCombo.SelectionChanged += (_, _) =>
         {
+            if (_compatibilityCapture is not null) return;
             _settings.QualityIndex = QualityCombo.SelectedIndex;
             _settings.Save();
 
@@ -1568,7 +1701,8 @@ public partial class RoomWindow : Window
         {
             if (tile.Bitmap is null || tile.Bitmap.PixelWidth != width || tile.Bitmap.PixelHeight != height)
             {
-                tile.Bitmap = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgra32, null);
+                // A captura GDI não preenche o alfa. A imagem da tela é sempre opaca.
+                tile.Bitmap = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgr32, null);
             }
 
             if (!ReferenceEquals(tile.Image.Source, tile.Bitmap))
@@ -1660,21 +1794,44 @@ public partial class RoomWindow : Window
             }
         }
 
-        if (_isSharing && _encoder is not null)
+        if (_waitingSince is { } since && Environment.TickCount64 - since >= 8000)
         {
-            var encoded = _encoder.FramesEncoded;
+            FailSharing("A captura não entregou a primeira imagem. Tente o modo compatível nas opções de transmissão.");
+        }
+
+        if (_isSharing && _encoder is { } encoder)
+        {
+            var encoded = encoder.OutputFrames;
             var delta = encoded - _lastFramesEncoded;
+            if (delta > 0)
+            {
+                if (_lastFramesEncoded == 0)
+                    Diagnose($"Primeiros quadros H.264 produzidos. Total = {encoded}.");
+                _lastOutputTick = Environment.TickCount64;
+            }
+            else if (Environment.TickCount64 - _lastOutputTick >= 6000)
+            {
+                if (encoder.FramesSubmitted == 0)
+                    FailSharing("A captura parou de entregar imagens. Tente o modo compatível nas opções de transmissão.");
+                else
+                    OnEncoderFailed(encoder, "ficou 6 segundos sem produzir vídeo");
+                return;
+            }
             _lastFramesEncoded = encoded;
 
-            var warning = !_encoder.HasProducedOutput && encoded > 30
-                ? " · ⚠ o encoder não está produzindo vídeo"
-                : string.Empty;
+            if (!_loggedSend && _client.ScreenFramesSent > _sentAtStart)
+            {
+                Diagnose("Vídeo escrito no canal de mídia TCP.");
+                _loggedSend = true;
+            }
+            ConnectionInfoText.Text = $"Vídeo {delta} fps · {encoder.VideoEncoder}";
 
-            ConnectionInfoText.Text = $"Enviando {delta} fps{warning}";
+            CheckCaptureStall();
 
             _blackFrameSeconds = _lastCapturedFrameWasBlack ? _blackFrameSeconds + 1 : 0;
             if (_blackFrameSeconds == 3)
             {
+                Diagnose("Captura preta por três segundos.");
                 StatusText.Text = "⚠ A tela capturada está totalmente preta. Se você está num jogo, "
                                 + "troque de \"tela cheia exclusiva\" para \"tela cheia sem bordas\" — "
                                 + "o Windows não deixa capturar jogos em tela cheia exclusiva.";
@@ -1732,6 +1889,7 @@ public partial class RoomWindow : Window
 
     private void OnStreamOptionsClick(object sender, RoutedEventArgs e)
     {
+        PopulateCompatibilityMonitors();
         StreamOptionsPopup.IsOpen = true;
     }
 

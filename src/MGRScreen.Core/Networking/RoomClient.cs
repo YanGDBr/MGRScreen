@@ -62,6 +62,11 @@ public sealed class RoomClient : IDisposable
     private bool _timedMedia;
     private int _ended;
     private long _lastPongAt;
+    private long _mediaWriteStarted;
+    private long _screenFramesSent;
+    /// <summary>Quadros de tela escritos no TCP local. Não confirma a recepção no destino.</summary>
+    public long ScreenFramesSent => Interlocked.Read(ref _screenFramesSent);
+    public bool HasEnded => Volatile.Read(ref _ended) != 0;
     private long _sequence;
 
     private readonly SemaphoreSlim _controlWriteLock = new(1, 1);
@@ -81,21 +86,54 @@ public sealed class RoomClient : IDisposable
     /// <summary>Conecta e faz o handshake. Retorna null em caso de sucesso, ou a mensagem de
     /// rejeição em caso de falha.</summary>
     public async Task<string?> ConnectAsync(string hostAddress, int controlPort, int mediaPort, string nickname,
-        string? password = null)
+        string? password = null, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(HasEnded, this);
         RejectedForPassword = false;
         SupportsRoomFeatures = false;
-
-        // Tentar de novo no mesmo objeto (depois de pedir a senha) não pode deixar a conexão
-        // recusada aberta.
-        _controlClient?.Dispose();
-
-        _cts = new CancellationTokenSource();
+        _cts ??= new CancellationTokenSource();
         var token = _cts.Token;
-        using var handshake = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var handshake = CancellationTokenSource.CreateLinkedTokenSource(token, cancellationToken);
         handshake.CancelAfter(TimeSpan.FromSeconds(8));
 
-        _controlClient = new TcpClient();
+        var connected = false;
+        string Channel() => _mediaClient is null ? $"controle (TCP {controlPort})" : $"mídia (TCP {mediaPort})";
+        try
+        {
+            var rejection = await JoinAsync(hostAddress, controlPort, mediaPort, nickname, password, handshake, token);
+            connected = rejection is null;
+            return rejection;
+        }
+        catch (OperationCanceledException ex) when (!token.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Tempo esgotado no canal de {Channel()}.", ex);
+        }
+        catch (Exception ex) when (ex is SocketException or IOException)
+        {
+            throw new IOException($"Falha no canal de {Channel()}. {ex.Message}", ex);
+        }
+        finally
+        {
+            // Se a segunda conexão falhar, o servidor precisa liberar a primeira imediatamente.
+            // A fila de saída continua disponível para uma nova tentativa (inclusive com senha).
+            if (!connected)
+            {
+                _mediaClient?.Dispose();
+                _controlClient?.Dispose();
+                _mediaClient = _controlClient = null;
+                _mediaStream = _controlStream = null;
+                ParticipantId = 0;
+                SupportsRoomFeatures = false;
+                lock (_participantsSync)
+                    _participants.Clear();
+            }
+        }
+    }
+
+    private async Task<string?> JoinAsync(string hostAddress, int controlPort, int mediaPort, string nickname,
+        string? password, CancellationTokenSource handshake, CancellationToken token)
+    {
+        _controlClient = new TcpClient { NoDelay = true };
         await _controlClient.ConnectAsync(hostAddress, controlPort, handshake.Token);
         _controlStream = _controlClient.GetStream();
 
@@ -121,7 +159,6 @@ public sealed class RoomClient : IDisposable
             if (string.IsNullOrEmpty(password))
             {
                 RejectedForPassword = true;
-                _controlClient.Dispose();
                 return "Esta sala é protegida por senha.";
             }
 
@@ -166,13 +203,19 @@ public sealed class RoomClient : IDisposable
         // Mesma razão do lado do servidor: buffers curtos pra o atraso não se esconder no kernel.
         // O de recepção é maior porque limita a banda em links com latência (128 KB aguentam
         // ~10 Mbps a 100 ms de ida e volta, acima do que a gente transmite).
-        _mediaClient = new TcpClient
+        // O token pertence ao servidor que aceitou a entrada. Não resolver o nome outra vez:
+        // uma segunda consulta pode devolver outro endereço, ou consumir o prazo da mídia.
+        var serverAddress = ((System.Net.IPEndPoint)_controlClient.Client.RemoteEndPoint!).Address;
+        if (serverAddress.IsIPv4MappedToIPv6)
+            serverAddress = serverAddress.MapToIPv4();
+        handshake.CancelAfter(TimeSpan.FromSeconds(8));
+        _mediaClient = new TcpClient(serverAddress.AddressFamily)
         {
             NoDelay = true,
             SendBufferSize = 32 * 1024,
             ReceiveBufferSize = 128 * 1024,
         };
-        await _mediaClient.ConnectAsync(hostAddress, mediaPort, handshake.Token);
+        await _mediaClient.ConnectAsync(serverAddress, mediaPort, handshake.Token);
         _mediaStream = _mediaClient.GetStream();
 
         var mediaToken = response.MediaToken ?? throw new InvalidDataException("Sala não enviou o token de mídia.");
@@ -434,7 +477,11 @@ public sealed class RoomClient : IDisposable
                     break;
                 }
 
+                Volatile.Write(ref _mediaWriteStarted, Environment.TickCount64);
                 await _mediaStream.WriteAsync(framed, token);
+                Volatile.Write(ref _mediaWriteStarted, 0);
+                if (TimedMedia.Type(framed) == MediaChunkType.Video)
+                    Interlocked.Increment(ref _screenFramesSent);
             }
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
@@ -465,9 +512,16 @@ public sealed class RoomClient : IDisposable
         {
             while (await timer.WaitForNextTickAsync(token))
             {
+                // O controle pode continuar respondendo mesmo quando o envio de mídia trava.
+                var writingSince = Volatile.Read(ref _mediaWriteStarted);
+                if (writingSince != 0 && Environment.TickCount64 - writingSince > 8000)
+                {
+                    ConnectionLost("O canal de mídia parou de enviar dados.");
+                    return;
+                }
                 if (Environment.TickCount64 - Interlocked.Read(ref _lastPongAt) > 8000)
                 {
-                    ConnectionLost();
+                    ConnectionLost("O canal de controle parou de responder.");
                     return;
                 }
                 _ = SendControlAsync(new RoomEnvelope { Kind = RoomMessageKind.Ping });
@@ -476,12 +530,12 @@ public sealed class RoomClient : IDisposable
         catch (OperationCanceledException) { }
     }
 
-    private void ConnectionLost()
+    private void ConnectionLost(string reason = "Conexão com a sala foi perdida.")
     {
         if (Interlocked.Exchange(ref _ended, 1) != 0)
             return;
         CloseSockets();
-        Disconnected?.Invoke("Conexão com a sala foi perdida.");
+        Disconnected?.Invoke(reason);
     }
 
     public void Disconnect()

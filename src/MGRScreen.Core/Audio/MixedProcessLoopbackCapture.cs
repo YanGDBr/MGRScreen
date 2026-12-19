@@ -49,19 +49,14 @@ public sealed class MixedProcessLoopbackCapture : IDisposable
         _excludedPids = excludedPids;
         _cts = new CancellationTokenSource();
 
-        RefreshSources();
-
-        if (SourceCount == 0)
-        {
-            Notice?.Invoke("Nenhum app tocando áudio no momento — o som entra assim que algum começar.");
-        }
-
-        _mixTask = Task.Run(() => MixLoopAsync(_cts.Token));
-        _rescanTask = Task.Run(() => RescanLoopAsync(_cts.Token));
+        // Cada ativação de áudio pode levar segundos. Não atrasar o primeiro quadro da tela.
+        var token = _cts.Token;
+        _mixTask = Task.Run(() => MixLoopAsync(token));
+        _rescanTask = Task.Run(() => RescanLoopAsync(token));
     }
 
     /// <summary>Descobre quais apps devem ser capturados agora e ajusta as capturas ativas.</summary>
-    private void RefreshSources()
+    private void RefreshSources(CancellationToken token)
     {
         var parentMap = ProcessTreeHelper.BuildParentMap();
         var candidates = AudioDeviceHelper.GetAppsWithAudio().Select(a => a.ProcessId).ToList();
@@ -93,16 +88,17 @@ public sealed class MixedProcessLoopbackCapture : IDisposable
 
             foreach (var pid in deduped.Where(p => !_sources.ContainsKey(p)))
             {
+                if (token.IsCancellationRequested) return;
+                var source = new Source { Capture = new ProcessLoopbackCapture() };
                 try
                 {
-                    var source = new Source();
-                    source.Capture = new ProcessLoopbackCapture();
                     source.Capture.DataAvailable += data => source.Append(data);
                     source.Capture.Start(pid, exclude: false);
                     _sources[pid] = source;
                 }
                 catch
                 {
+                    source.Capture.Dispose();
                     // App pode ter fechado entre a listagem e a captura — só ignora.
                 }
             }
@@ -115,9 +111,12 @@ public sealed class MixedProcessLoopbackCapture : IDisposable
 
         try
         {
+            RefreshSources(token);
+            if (!token.IsCancellationRequested && SourceCount == 0)
+                Notice?.Invoke("Nenhum app tocando áudio no momento — o som entra assim que algum começar.");
             while (await timer.WaitForNextTickAsync(token))
             {
-                RefreshSources();
+                RefreshSources(token);
             }
         }
         catch (OperationCanceledException)

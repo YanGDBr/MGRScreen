@@ -25,10 +25,25 @@ public partial class RoomWindow
     /// novo até entrar ou a pessoa desistir.</summary>
     private async Task<string?> ConnectAskingPasswordAsync()
     {
+        var retry = true;
         while (true)
         {
-            var rejection = await _client.ConnectAsync(
-                _hostAddress, MainWindow.ControlPort, MainWindow.MediaPort, _nickname, _password);
+            string? rejection;
+            try
+            {
+                rejection = await _client.ConnectAsync(
+                    _hostAddress, MainWindow.ControlPort, MainWindow.MediaPort, _nickname, _password);
+            }
+            catch (Exception ex) when (retry && !_shuttingDown && ex is IOException or TimeoutException)
+            {
+                retry = false;
+                Diagnose($"Entrada falhou. {ex.Message}");
+                StatusText.Text = $"{ex.Message} Tentando de novo...";
+                await Task.Delay(1000);
+                if (_shuttingDown)
+                    return "Sala fechada.";
+                continue;
+            }
 
             if (rejection is null || !_client.RejectedForPassword)
             {
@@ -42,6 +57,7 @@ public partial class RoomWindow
             }
 
             _password = typed;
+            retry = true;
         }
     }
 
@@ -110,8 +126,7 @@ public partial class RoomWindow
     private int _appliedVideoProcessing;
 
     /// <summary>Preferência das configurações: codificar e decodificar no processador, mesmo
-    /// havendo placa de vídeo. A conversão de cor da captura continua na placa de qualquer jeito
-    /// (no processador ela custaria mais do que tudo o que esta opção economiza).</summary>
+    /// havendo placa de vídeo. Também pula a conversão de cor por shaders na captura.</summary>
     private bool PreferCpu => _settings.VideoProcessing == 1;
 
     /// <summary>A opção mudou com a sala aberta: vale na hora, reiniciando o que estiver rodando.</summary>
@@ -124,7 +139,8 @@ public partial class RoomWindow
 
         _appliedVideoProcessing = _settings.VideoProcessing;
 
-        if (_isSharing)
+        _capture.UseCpuConversion = PreferCpu;
+        if (_isSharing && _compatibilityCapture is null)
         {
             RestartStreamingWithCurrentQuality();
         }

@@ -224,10 +224,8 @@ public sealed class SettingsWindow : Window
             {
                 new TextBlock { Text = "Quem codifica e decodifica o vídeo", Style = Res<Style>("LabelTextStyle") },
                 mode,
-                Hint("A placa de vídeo é a melhor escolha pra quase todo mundo: ela tem um circuito só pra vídeo, "
-                   + "que quase não disputa com o jogo. Troque pro processador se a transmissão trava quando o jogo "
-                   + "usa a placa no limite, se a placa é antiga ou integrada e a imagem sai ruim, ou se o encoder "
-                   + "dela falha. No processador, transmitir em 1080p60 ocupa por volta de meio núcleo a mais."),
+                Hint("Se a tela ficar preta ou a transmissão travar, teste Processador (CPU) e 720p a 30 fps. "
+                   + "Nesse modo o processador também converte as cores e reduz a resolução da tela."),
                 Hint("Vale na hora, inclusive com a sala aberta (a transmissão dá uma engasgada de um segundo)."),
             },
         };
