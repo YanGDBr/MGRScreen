@@ -199,7 +199,7 @@
                             Style="{StaticResource DangerButtonStyle}" Padding="18,9"
                             Click="OnStopShareClick" Visibility="Collapsed"/>
                     <Button x:Name="StreamOptionsButton" Content="&#xE9E9;" Style="{StaticResource IconButtonStyle}"
-                            Margin="4,0,0,0" ToolTip="Áudio e qualidade da transmissão"
+                            Margin="4,0,0,0" ToolTip="Captura, áudio e qualidade da transmissão"
                             Click="OnStreamOptionsClick"/>
                 </StackPanel>
 
@@ -225,7 +225,24 @@
 
         <!-- ============ Painéis flutuantes ============ -->
 
-        <!-- Áudio e qualidade do que eu transmito. -->
+        <Popup x:Name="SourcePopup" PlacementTarget="{Binding ElementName=ShareButton}"
+               Placement="Top" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+            <Border Style="{StaticResource FlyoutStyle}" Width="338">
+                <StackPanel>
+                    <TextBlock Text="COMPARTILHAR MONITOR INTEIRO" Style="{StaticResource SectionHeaderTextStyle}"/>
+                    <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto" Margin="0,6,0,0">
+                        <StackPanel x:Name="MonitorButtons"/>
+                    </ScrollViewer>
+                    <Button x:Name="SourceMethodButton" Style="{StaticResource MenuItemButtonStyle}"
+                            Tag="&#xE9E9;" Click="OnStreamOptionsClick" Margin="0,4,0,12"/>
+                    <TextBlock Text="COMPARTILHAR UMA JANELA" Style="{StaticResource SectionHeaderTextStyle}"/>
+                    <Button Content="Abrir seletor do Windows (WGC)" Margin="0,8,0,0"
+                            Style="{StaticResource SecondaryButtonStyle}" Click="OnPickWindowClick"/>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- Captura, áudio e qualidade da transmissão. -->
         <Popup x:Name="StreamOptionsPopup" PlacementTarget="{Binding ElementName=StreamOptionsButton}"
                Placement="Top" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
             <Border Style="{StaticResource FlyoutStyle}" Width="320">
@@ -253,12 +270,15 @@
                     </ComboBox>
                     <TextBlock Style="{StaticResource CaptionTextStyle}" Margin="0,8,0,0"
                                Text="Trocar a qualidade durante a transmissão vale na hora."/>
-                    <StackPanel x:Name="CompatibilityOptions" Margin="0,16,0,0">
-                        <TextBlock Text="MODO COMPATÍVEL" Style="{StaticResource SectionHeaderTextStyle}"/>
-                        <TextBlock Style="{StaticResource CaptionTextStyle}" Margin="0,6,0,6" TextWrapping="Wrap"
-                                   Text="Se a captura falhar, escolha abaixo um monitor inteiro para transmitir pela CPU em até 720p a 30 fps."/>
-                        <StackPanel x:Name="CompatibilityMonitors"/>
-                    </StackPanel>
+                    <TextBlock Text="MÉTODO DE CAPTURA" Style="{StaticResource SectionHeaderTextStyle}" Margin="0,16,0,0"/>
+                    <ComboBox x:Name="CaptureModeCombo" Margin="0,6,0,0">
+                        <ComboBoxItem Content="Automático (recomendado)"/>
+                        <ComboBoxItem Content="Windows Graphics Capture (WGC)"/>
+                        <ComboBoxItem Content="DXGI Desktop Duplication"/>
+                        <ComboBoxItem Content="Compatibilidade (GDI)"/>
+                    </ComboBox>
+                    <TextBlock x:Name="CaptureModeHint" Style="{StaticResource CaptionTextStyle}"
+                               Margin="0,8,0,0" TextWrapping="Wrap"/>
                 </StackPanel>
             </Border>
         </Popup>

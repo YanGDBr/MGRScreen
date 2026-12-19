@@ -27,12 +27,9 @@ public readonly struct CapturedFrame
 }
 
 /// <summary>
-/// Captura de tela via Windows.Graphics.Capture (WGC) — a mesma API usada por OBS, Discord e
-/// Xbox Game Bar. Fluxo: usuário escolhe monitor/janela no picker nativo do Windows -> criamos
-/// um Direct3D11CaptureFramePool "free-threaded" -> a cada frame copiamos a textura da GPU pra
-/// uma staging texture e lemos os bytes (BGRA) pra CPU -> evento <see cref="FrameCaptured"/>.
+/// Captura WGC para itens do seletor e monitores, ou DXGI para um monitor explícito.
 /// </summary>
-public sealed class ScreenCaptureService : IDisposable
+public sealed partial class ScreenCaptureService : IDisposable
 {
     public event Action<CapturedFrame>? FrameCaptured;
 
@@ -77,17 +74,12 @@ public sealed class ScreenCaptureService : IDisposable
     public bool UseCpuConversion { get => _useCpuConversion; set => _useCpuConversion = value; }
     private readonly object _frameLock = new();
     private bool _failed;
+    private int _generation;
 
-    private GpuNv12Converter? _converter;
-    private bool _gpuConversionFailed;
-    private byte[]? _nv12Buffer;
-
+    private TextureFrameReader? _reader;
     private ID3D11Device? _d3dDevice;
-    private ID3D11DeviceContext? _d3dContext;
     private Direct3D11CaptureFramePool? _framePool;
     private GraphicsCaptureSession? _session;
-    private ID3D11Texture2D? _stagingTexture;
-    private byte[]? _frameBuffer;
     private int _poolWidth;
     private int _poolHeight;
 
@@ -100,65 +92,32 @@ public sealed class ScreenCaptureService : IDisposable
     /// captura. <paramref name="ownerHwnd"/> é o HWND da janela do app (necessário para o
     /// picker saber onde exibir a UI de seleção em apps desktop não empacotados).
     /// </summary>
-    /// <summary>
-    /// Qual monitor foi capturado da última vez (nome de dispositivo do Windows, tipo
-    /// "\\.\DISPLAY1"), ou null se foi uma janela / não deu pra identificar. É o que permite
-    /// oferecer "compartilhar de novo" sem abrir o seletor.
-    /// </summary>
-    public string? LastMonitorDeviceName { get; private set; }
-
     public async Task<bool> StartAsync(IntPtr ownerHwnd)
     {
+        var generation = _generation;
         var picker = new GraphicsCapturePicker();
         CaptureInterop.InitializeWithWindow(picker, ownerHwnd);
 
         var item = await picker.PickSingleItemAsync();
-        if (item is null)
+        if (item is null || generation != _generation)
         {
             return false; // usuário cancelou o picker
         }
 
-        LastMonitorDeviceName = IdentifyMonitor(item);
+        // O seletor não distingue janela de monitor com segurança. Nunca inferir o alvo pelo tamanho.
 
         await StartForItemAsync(item);
         return true;
     }
 
     /// <summary>Captura um monitor conhecido direto, sem passar pelo seletor do Windows.</summary>
-    public async Task<bool> StartForMonitorAsync(string deviceName)
-    {
-        var monitor = MonitorEnumerator.GetMonitors().FirstOrDefault(m => m.DeviceName == deviceName);
-        if (monitor is null)
-        {
-            return false; // monitor foi desconectado desde a última vez
-        }
-
-        var item = CaptureInterop.CreateItemForMonitor(monitor.Handle);
-        LastMonitorDeviceName = deviceName;
-
-        await StartForItemAsync(item);
-        return true;
-    }
-
-    /// <summary>
-    /// Descobre se o que o usuário escolheu no seletor é um monitor, casando o tamanho do alvo
-    /// com o dos monitores. Se dois monitores tiverem exatamente a mesma resolução não dá pra
-    /// saber qual é, e aí prefiro não lembrar nada a lembrar errado e compartilhar a tela errada
-    /// da próxima vez. (O WGC não expõe o HMONITOR do item escolhido.)
-    /// </summary>
-    private static string? IdentifyMonitor(GraphicsCaptureItem item)
-    {
-        var matches = MonitorEnumerator.GetMonitors()
-            .Where(m => m.Width == item.Size.Width && m.Height == item.Size.Height)
-            .ToList();
-
-        return matches.Count == 1 ? matches[0].DeviceName : null;
-    }
+    public Task StartForMonitorAsync(MonitorInfo monitor) =>
+        StartForItemAsync(CaptureInterop.CreateItemForMonitor(monitor.Handle));
 
     private async Task StartForItemAsync(GraphicsCaptureItem item)
     {
         _d3dDevice = Direct3D11Helpers.CreateD3DDevice();
-        _d3dContext = _d3dDevice.ImmediateContext;
+        _reader = new TextureFrameReader(_d3dDevice);
         var winrtDevice = Direct3D11Helpers.CreateDirect3DDeviceFromD3D11Device(_d3dDevice);
 
         var size = item.Size;
@@ -173,7 +132,7 @@ public sealed class ScreenCaptureService : IDisposable
 
         _framePool.FrameArrived += OnFrameArrived;
 
-        _session = _framePool.CreateCaptureSession(item);
+        var session = _session = _framePool.CreateCaptureSession(item);
 
         try
         {
@@ -191,13 +150,13 @@ public sealed class ScreenCaptureService : IDisposable
         try
         {
             await GraphicsCaptureAccess.RequestAccessAsync(GraphicsCaptureAccessKind.Borderless);
-            _session.IsBorderRequired = false;
+            if (_session == session) session.IsBorderRequired = false;
         }
         catch
         {
         }
 
-        _session.StartCapture();
+        if (_session == session) session.StartCapture();
     }
 
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
@@ -265,122 +224,19 @@ public sealed class ScreenCaptureService : IDisposable
 
         using var sourceTexture = Direct3D11Helpers.GetTexture2DFromSurface(frame.Surface);
 
-        int cropX = 0, cropY = 0, cropWidth = width, cropHeight = height;
-        if (CropRegion is { } crop)
-        {
-            // Nunca deslocar o recorte pra fora da área escolhida, nem se a resolução mudar.
-            if (crop.X < 0 || crop.Y < 0 || crop.Width < 2 || crop.Height < 2 ||
-                crop.X > width - crop.Width || crop.Y > height - crop.Height)
-                throw new InvalidOperationException("A região saiu da tela. Selecione novamente.");
-            (cropX, cropY, cropWidth, cropHeight) = crop;
-        }
-
-        if (!UseCpuConversion && !_gpuConversionFailed)
-        {
-            var (outWidth, outHeight) = SessionSettings.ScaleToHeight(cropWidth, cropHeight, MaxOutputHeight);
-            var converted = false;
-            try
-            {
-                var size = FrameLayout.ByteCount(FramePixelFormat.Nv12, outWidth, outHeight);
-                if (_nv12Buffer is null || _nv12Buffer.Length != size)
-                {
-                    _nv12Buffer = new byte[size];
-                }
-
-                _converter ??= new GpuNv12Converter(_d3dDevice!, _d3dContext!);
-                _converter.Convert(sourceTexture, cropX, cropY, cropWidth, cropHeight, outWidth, outHeight, _nv12Buffer);
-                converted = true;
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                _gpuConversionFailed = true;
-                _converter?.Dispose();
-                _converter = null;
-                GpuConversionUnavailable?.Invoke(ex.Message);
-            }
-
-            if (converted)
-            {
-                FrameCaptured?.Invoke(new CapturedFrame
-                {
-                    Data = _nv12Buffer!,
-                    Width = outWidth,
-                    Height = outHeight,
-                    Format = FramePixelFormat.Nv12,
-                    SourceWidth = cropWidth,
-                    SourceHeight = cropHeight,
-                });
-                return;
-            }
-        }
-
-        width = cropWidth;
-        height = cropHeight;
-        var staging = _stagingTexture?.Description;
-        if (staging is null || staging.Value.Width != width || staging.Value.Height != height)
-        {
-            _stagingTexture?.Dispose();
-            _stagingTexture = CreateStagingTexture(width, height);
-            _frameBuffer = new byte[checked(width * height * 4)];
-        }
-        var box = new Vortice.Mathematics.Box(cropX, cropY, 0, cropX + width, cropY + height, 1);
-        _d3dContext!.CopySubresourceRegion(_stagingTexture!, 0, 0, 0, 0, sourceTexture, 0, box);
-
-        var mapped = _d3dContext.Map(_stagingTexture!, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
-        try
-        {
-            var data = _frameBuffer!;
-            unsafe
-            {
-                var src = (byte*)mapped.DataPointer;
-                fixed (byte* destPtr = data)
-                {
-                    var rowBytes = width * 4;
-                    if (mapped.RowPitch == (uint)rowBytes)
-                    {
-                        Buffer.MemoryCopy(src, destPtr, data.Length, data.Length);
-                    }
-                    else
-                    {
-                        for (var row = 0; row < height; row++)
-                        {
-                            Buffer.MemoryCopy(src + (row * mapped.RowPitch), destPtr + (row * rowBytes), rowBytes, rowBytes);
-                        }
-                    }
-                }
-            }
-
-            FrameCaptured?.Invoke(new CapturedFrame { Data = data, Width = width, Height = height });
-        }
-        finally
-        {
-            _d3dContext.Unmap(_stagingTexture!, 0);
-        }
-    }
-
-    private ID3D11Texture2D CreateStagingTexture(int width, int height)
-    {
-        var description = new Texture2DDescription
-        {
-            Width = (uint)width,
-            Height = (uint)height,
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = Vortice.DXGI.Format.B8G8R8A8_UNorm,
-            SampleDescription = new Vortice.DXGI.SampleDescription(1, 0),
-            Usage = ResourceUsage.Staging,
-            BindFlags = BindFlags.None,
-            CPUAccessFlags = CpuAccessFlags.Read,
-        };
-        return _d3dDevice!.CreateTexture2D(description);
+        FrameCaptured?.Invoke(_reader!.Read(sourceTexture, width, height, CropRegion,
+            MaxOutputHeight, UseCpuConversion, GpuConversionUnavailable));
     }
 
     public void Stop()
     {
+        _generation++;
         // Espera a cópia em andamento e impede callbacks atrasados de usar texturas liberadas.
         Direct3D11CaptureFramePool? pool;
         lock (_frameLock)
         {
+            _duplication?.Cancel();
+            _duplication = null;
             pool = _framePool;
             _framePool = null;
         }
@@ -393,17 +249,9 @@ public sealed class ScreenCaptureService : IDisposable
             pool.Dispose();
         }
 
-        _converter?.Dispose();
-        _converter = null;
-        _nv12Buffer = null;
-
-        _stagingTexture?.Dispose();
-        _stagingTexture = null;
-        _frameBuffer = null;
+        _reader?.Dispose();
+        _reader = null;
         _pacedFps = 0;
-
-        _d3dContext?.Dispose();
-        _d3dContext = null;
         _d3dDevice?.Dispose();
         _d3dDevice = null;
     }

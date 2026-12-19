@@ -140,7 +140,7 @@ public partial class RoomWindow
         _appliedVideoProcessing = _settings.VideoProcessing;
 
         _capture.UseCpuConversion = PreferCpu;
-        if (_isSharing && _compatibilityCapture is null)
+        if (_isSharing && !_switchingCapture && _compatibilityCapture is null)
         {
             RestartStreamingWithCurrentQuality();
         }
@@ -325,15 +325,14 @@ public partial class RoomWindow
             return;
         }
 
-        var monitor = _settings.LastMonitorDeviceName;
+        var monitor = _settings.LastExplicitMonitorDeviceName;
         if (string.IsNullOrEmpty(monitor) || !ShareButton.IsEnabled)
         {
             RestoreFromTray();
             return;
         }
 
-        _capture.CropRegion = null;
-        await StartCaptureAsync(() => _capture.StartForMonitorAsync(monitor));
+        await ShareAgainAsync();
     }
 
     // ---------------------------------------------------------------- configurações
@@ -372,13 +371,7 @@ public partial class RoomWindow
             return;
         }
 
-        _capture.CropRegion = (rect.X, rect.Y, rect.Width, rect.Height);
-        StatusText.Text = $"Compartilhando uma região de {rect.Width}x{rect.Height}...";
-        var started = await StartCaptureAsync(() => _capture.StartForMonitorAsync(monitor.DeviceName));
-        if (!started)
-        {
-            _capture.CropRegion = null;
-        }
+        await StartCaptureAsync(new CaptureTarget(monitor, (rect.X, rect.Y, rect.Width, rect.Height)));
     }
 
     // ---------------------------------------------------------------- gravação

@@ -30,10 +30,11 @@ public sealed class AppSettings
 
     /// <summary>Índices dos combos da sala, pra não reconfigurar tudo toda vez.</summary>
     public int QualityIndex { get; set; }
+    public MGRScreen.Core.Capture.CaptureMethod CaptureMethod { get; set; }
     public int AudioModeIndex { get; set; }
 
     /// <summary>Monitor compartilhado da última vez (quando deu pra identificar).</summary>
-    public string LastMonitorDeviceName { get; set; } = "";
+    public string LastExplicitMonitorDeviceName { get; set; } = "";
 
     /// <summary>Última câmera usada — aparece primeiro na lista quando há mais de uma.</summary>
     public string LastCameraId { get; set; } = "";

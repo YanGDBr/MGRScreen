@@ -91,9 +91,6 @@ public partial class RoomWindow : Window
     private long _lastOutputTick;
     private long _sentAtStart;
     private bool _loggedSend;
-    private int _blackFrameSeconds;
-    private long _lastBlackCheckTick;
-    private volatile bool _lastCapturedFrameWasBlack;
 
     private readonly DispatcherTimer _statsTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private long _lastFramesEncoded;
@@ -178,7 +175,7 @@ public partial class RoomWindow : Window
             var id = Volatile.Read(ref _captureId);
             Dispatcher.BeginInvoke(() =>
             {
-                if (id == _captureId) FailSharing($"Erro na captura da tela. {reason}");
+                if (id == _captureId && !_shuttingDown) _ = RecoverCaptureAsync(reason);
             });
         };
         _audioCapture.Notice += message => Dispatcher.BeginInvoke(() => StatusText.Text = message);
@@ -481,78 +478,8 @@ public partial class RoomWindow : Window
         ShowToast(message, "");
     }
 
-    private async void OnShareClick(object sender, RoutedEventArgs e)
-    {
-        _capture.CropRegion = null;
-        StatusText.Text = "Escolha o monitor/janela na janela do Windows que vai abrir...";
-        await StartCaptureAsync(() => _capture.StartAsync(new WindowInteropHelper(this).Handle));
-    }
-
-    /// <summary>Compartilha direto o mesmo monitor da última vez, sem abrir o seletor.</summary>
-    private async void OnShareAgainClick(object sender, RoutedEventArgs e)
-    {
-        _capture.CropRegion = null;
-        var monitor = _settings.LastMonitorDeviceName;
-        StatusText.Text = "Compartilhando o mesmo monitor da última vez...";
-
-        await StartCaptureAsync(() => _capture.StartForMonitorAsync(monitor));
-    }
-
-    private async Task<bool> StartCaptureAsync(Func<Task<bool>> start)
-    {
-        SetShareEnabled(false);
-        var id = Interlocked.Increment(ref _captureId);
-
-        try
-        {
-            _capture.TargetFps = QualityCombo.SelectedIndex is 1 or 2 ? 60 : 30;
-            _capture.MaxOutputHeight = SelectedMaxHeight;
-            _capture.UseCpuConversion = PreferCpu;
-            _capture.FrameCaptured += OnLocalFrameCaptured;
-            _waitingForFirstFrame = true;
-
-            var started = await start();
-            if (_shuttingDown || id != _captureId)
-            {
-                if (_shuttingDown) _capture.Stop();
-                return false;
-            }
-            if (!started)
-            {
-                _capture.FrameCaptured -= OnLocalFrameCaptured;
-                _waitingForFirstFrame = false;
-                StatusText.Text = "Nenhuma tela selecionada.";
-                SetShareEnabled(true);
-                UpdateShareAgainButton();
-                return false;
-            }
-
-            // Só dá pra oferecer "de novo" quando foi um monitor identificável.
-            _settings.LastMonitorDeviceName = _compatibilityCapture is null ? _capture.LastMonitorDeviceName ?? "" : "";
-            _settings.AudioModeIndex = AudioModeCombo.SelectedIndex;
-            _settings.Save();
-
-            if (!_isSharing)
-            {
-                _waitingSince = Environment.TickCount64;
-                StatusText.Text = "Aguardando a primeira imagem do Windows...";
-                Diagnose(_compatibilityCapture is null ? $"Captura do Windows iniciada. Conversão na CPU = {PreferCpu}."
-                    : "Captura em modo compatível iniciada.");
-            }
-            return true;
-        }
-        catch (Exception ex)
-        {
-            if (!_shuttingDown && id == _captureId)
-                FailSharing($"Erro ao iniciar captura. {ex.Message}");
-            return false;
-        }
-    }
-
     private void OnLocalFrameCaptured(CapturedFrame frame)
     {
-        Volatile.Write(ref _lastCaptureTick, Environment.TickCount64);
-
         // A captura normalmente já entrega NV12 reduzido na GPU; o tamanho original vem à parte.
         var sourceWidth = frame.SourceWidth > 0 ? frame.SourceWidth : frame.Width;
         var sourceHeight = frame.SourceHeight > 0 ? frame.SourceHeight : frame.Height;
@@ -568,6 +495,7 @@ public partial class RoomWindow : Window
             return;
         }
 
+        _health.Observe(frame, Environment.TickCount64);
         if (_waitingForFirstFrame)
         {
             _waitingForFirstFrame = false;
@@ -579,7 +507,9 @@ public partial class RoomWindow : Window
             {
                 if (_shuttingDown || id != _captureId) return;
                 _waitingSince = null;
+                _switchingCapture = false;
                 BeginStreaming(width, height, format, sourceWidth, sourceHeight, first);
+                if (_isSharing) CaptureStarted();
             });
             return;
         }
@@ -611,54 +541,10 @@ public partial class RoomWindow : Window
             encoder.SubmitFrame(frame.Data);
         }
 
-        // Uma vez por segundo, checa se a captura está vindo totalmente preta. É o sintoma
-        // clássico de jogo em tela cheia EXCLUSIVA: o WGC entrega frames, mas pretos — e aí
-        // quem assiste vê tela preta sem nenhuma pista do motivo.
-        var now = Environment.TickCount64;
-        if (_isSharing && now - _lastBlackCheckTick >= 1000)
-        {
-            _lastBlackCheckTick = now;
-            _lastCapturedFrameWasBlack = IsMostlyBlack(frame.Data, width, height, format);
-        }
-
         if (!_backgroundMode && _tiles.TryGetValue(LocalTileId, out var tile) && tile.Watching)
         {
             PushFrameToTile(tile, frame.Data, width, height, format);
         }
-    }
-
-    /// <summary>Amostra ~400 pixels espalhados em vez de varrer o frame inteiro.</summary>
-    private static bool IsMostlyBlack(byte[] data, int width, int height, FramePixelFormat format)
-    {
-        const int samples = 400;
-
-        if (format != FramePixelFormat.Bgra)
-        {
-            // Só o plano Y (brilho). Preto em faixa limitada é 16; 28 dá a mesma folga do BGRA.
-            var luma = width * height;
-            var lumaStep = Math.Max(1, luma / samples);
-            for (var i = 0; i < luma; i += lumaStep)
-            {
-                if (data[i] > 28)
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
-        var step = Math.Max(4, data.Length / samples / 4 * 4);
-
-        for (var i = 0; i + 2 < data.Length; i += step)
-        {
-            if (data[i] > 12 || data[i + 1] > 12 || data[i + 2] > 12)
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     /// <summary>Altura máxima do preset escolhido (UI thread).
@@ -750,8 +636,6 @@ public partial class RoomWindow : Window
         _ = _client.AnnounceStreamStartedAsync(_myStreamInfo);
 
         _isSharing = true;
-        _blackFrameSeconds = 0;
-        _lastCapturedFrameWasBlack = false;
         _lastOutputTick = Environment.TickCount64;
         _lastFramesEncoded = 0;
         _sentAtStart = _client.ScreenFramesSent;
@@ -771,7 +655,6 @@ public partial class RoomWindow : Window
         if (first is not null)
         {
             encoder.SubmitFrame(first);
-            _lastCapturedFrameWasBlack = IsMostlyBlack(first, width, height, format);
             if (!_backgroundMode && _tiles.TryGetValue(LocalTileId, out var tile))
                 PushFrameToTile(tile, first, width, height, format);
         }
@@ -790,6 +673,14 @@ public partial class RoomWindow : Window
         }
 
         StatusText.Text = "Trocando a qualidade da transmissão...";
+
+        // Uma área de trabalho estática pode não gerar outro quadro DXGI. Uma nova
+        // duplicação fornece a imagem inicial no tamanho e formato do novo preset.
+        if (_activeMethod == CaptureMethod.Dxgi)
+        {
+            _ = StartMethodAsync(_activeMethod);
+            return;
+        }
 
         // A captura lê os dois a cada frame, então mudar aqui vale imediatamente.
         _capture.TargetFps = QualityCombo.SelectedIndex is 1 or 2 ? 60 : 30;
@@ -924,21 +815,13 @@ public partial class RoomWindow : Window
         if (wasSharing)
             Diagnose($"Fim da transmissão. Quadros de tela escritos no TCP nesta conexão = {_client.ScreenFramesSent - _sentAtStart}.");
         _isSharing = false;
-        _waitingForFirstFrame = false;
-        _waitingSince = null;
         _myStreamInfo = null;
-        _capture.FrameCaptured -= OnLocalFrameCaptured;
-        _capture.Stop();
-        if (_compatibilityCapture is not null)
-            QualityCombo.SelectedIndex = _settings.QualityIndex;
-        lock (_compatibilityLock)
-        {
-            _compatibilityCapture?.Cancel();
-            _compatibilityCapture?.Dispose();
-            _compatibilityCapture = null;
-        }
-        QualityCombo.IsEnabled = true;
-        Interlocked.Increment(ref _captureId);
+        StopCaptureSource();
+        _target = null;
+        if (_rollback is { } previous) _settings.CaptureMethod = previous.Preference;
+        _rollback = null;
+        _switchingCapture = false;
+        UpdateCaptureControls();
 
         _audioCapture.AudioCaptured -= OnLocalAudioCaptured;
         _audioCapture.Stop();
@@ -1357,9 +1240,12 @@ public partial class RoomWindow : Window
             AudioModeCombo.SelectedIndex = _settings.AudioModeIndex;
         }
 
+        if (!Enum.IsDefined(_settings.CaptureMethod)) _settings.CaptureMethod = CaptureMethod.Automatic;
+        UpdateCaptureControls();
+        CaptureModeCombo.SelectionChanged += OnCaptureModeChanged;
         QualityCombo.SelectionChanged += (_, _) =>
         {
-            if (_compatibilityCapture is not null) return;
+            if (_updatingCaptureControls || _switchingCapture || _compatibilityCapture is not null) return;
             _settings.QualityIndex = QualityCombo.SelectedIndex;
             _settings.Save();
 
@@ -1382,7 +1268,7 @@ public partial class RoomWindow : Window
     /// </summary>
     private void UpdateShareAgainButton()
     {
-        var saved = _settings.LastMonitorDeviceName;
+        var saved = _settings.LastExplicitMonitorDeviceName;
 
         var stillConnected = !string.IsNullOrEmpty(saved)
                              && MonitorEnumerator.GetMonitors().Any(m => m.DeviceName == saved);
@@ -1796,7 +1682,7 @@ public partial class RoomWindow : Window
 
         if (_waitingSince is { } since && Environment.TickCount64 - since >= 8000)
         {
-            FailSharing("A captura não entregou a primeira imagem. Tente o modo compatível nas opções de transmissão.");
+            _ = RecoverCaptureAsync("A captura não entregou a primeira imagem.");
         }
 
         if (_isSharing && _encoder is { } encoder)
@@ -1812,7 +1698,7 @@ public partial class RoomWindow : Window
             else if (Environment.TickCount64 - _lastOutputTick >= 6000)
             {
                 if (encoder.FramesSubmitted == 0)
-                    FailSharing("A captura parou de entregar imagens. Tente o modo compatível nas opções de transmissão.");
+                    _ = RecoverCaptureAsync("A captura parou de entregar imagens.");
                 else
                     OnEncoderFailed(encoder, "ficou 6 segundos sem produzir vídeo");
                 return;
@@ -1824,18 +1710,8 @@ public partial class RoomWindow : Window
                 Diagnose("Vídeo escrito no canal de mídia TCP.");
                 _loggedSend = true;
             }
-            ConnectionInfoText.Text = $"Vídeo {delta} fps · {encoder.VideoEncoder}";
-
+            ConnectionInfoText.Text = $"{ActiveMethodName} · {delta} fps · {encoder.VideoEncoder}";
             CheckCaptureStall();
-
-            _blackFrameSeconds = _lastCapturedFrameWasBlack ? _blackFrameSeconds + 1 : 0;
-            if (_blackFrameSeconds == 3)
-            {
-                Diagnose("Captura preta por três segundos.");
-                StatusText.Text = "⚠ A tela capturada está totalmente preta. Se você está num jogo, "
-                                + "troque de \"tela cheia exclusiva\" para \"tela cheia sem bordas\" — "
-                                + "o Windows não deixa capturar jogos em tela cheia exclusiva.";
-            }
         }
 
         var peak = _audioCapture.PeakLevel;
@@ -1889,7 +1765,7 @@ public partial class RoomWindow : Window
 
     private void OnStreamOptionsClick(object sender, RoutedEventArgs e)
     {
-        PopulateCompatibilityMonitors();
+        SourcePopup.IsOpen = false;
         StreamOptionsPopup.IsOpen = true;
     }
 

@@ -5,11 +5,7 @@ namespace MGRScreen.Core.Capture;
 public sealed record MonitorInfo(IntPtr Handle, string DeviceName, int Width, int Height, bool IsPrimary);
 
 /// <summary>
-/// Lista os monitores conectados — usado apenas para exibir informação (quantos monitores,
-/// resolução) na UI do Host. A seleção efetiva de qual tela compartilhar acontece através do
-/// picker nativo do Windows (<see cref="ScreenCaptureService"/> usa GraphicsCapturePicker), que
-/// é a forma suportada e mais simples de deixar o usuário escolher monitor/janela sem termos
-/// que reimplementar a lógica de CreateForMonitor via COM interop nós mesmos.
+/// Lista monitores para seleção explícita. O nome do dispositivo identifica a saída DXGI.
 /// </summary>
 public static class MonitorEnumerator
 {

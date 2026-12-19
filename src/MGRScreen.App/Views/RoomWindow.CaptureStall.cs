@@ -1,92 +1,60 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
+using MGRScreen.Core.Capture;
 
 namespace MGRScreen.App.Views;
 
-/// <summary>
-/// Percebe quando a captura para de receber imagem por causa de um jogo em tela cheia EXCLUSIVA.
-///
-/// Nesse modo o jogo desenha direto no monitor, sem passar pelo compositor do Windows, e a API de
-/// captura (WGC) simplesmente deixa de entregar frames. Quem assiste vê a última imagem
-/// congelada e quem transmite não vê nada de errado. Jogos em DirectX escapam disso porque o
-/// Windows os converte em "tela cheia otimizada"; jogos em OpenGL (Stardew Valley, Minecraft
-/// Java) não. Não dá pra consertar daqui: o que dá é avisar e dizer o que trocar no jogo.
-/// </summary>
 public partial class RoomWindow
 {
-    private long _lastCaptureTick;
-    private bool _stallWarningShown;
+    private CaptureHealth _health = new();
+    private uint _lastInputTime;
 
-    /// <summary>Chamado uma vez por segundo enquanto estou compartilhando.</summary>
     private void CheckCaptureStall()
     {
-        var silentFor = Environment.TickCount64 - Volatile.Read(ref _lastCaptureTick);
+        var input = new LastInputInfo { Size = (uint)Marshal.SizeOf<LastInputInfo>() };
+        bool activity = GetLastInputInfo(ref input) && input.Time != _lastInputTime;
+        _lastInputTime = input.Time;
+        var monitor = _target?.Monitor;
+        var reason = _health.Check(Environment.TickCount64,
+            FullscreenForegroundApp(monitor?.Handle), activity);
+        if (reason is null) return;
 
-        // Tela parada também não gera frames, e isso é normal. Só vira suspeita quando o silêncio
-        // é longo E há um programa de outra pessoa cobrindo o monitor inteiro em primeiro plano.
-        if (silentFor < 5000)
+        if (_target?.Next(_settings.CaptureMethod, _activeMethod) is not null)
         {
-            _stallWarningShown = false;
+            _ = RecoverCaptureAsync(reason);
             return;
         }
 
-        if (_stallWarningShown || FullscreenForegroundApp() is not { } app)
-        {
-            return;
-        }
-
-        _stallWarningShown = true;
-        var message = $"A captura parou de receber imagem com \"{app}\" em tela cheia. Se a transmissão congelou, "
-                    + "troque o modo de janela do jogo para \"janela sem bordas\" (Windowed Borderless): fica igual "
-                    + "pra você e volta a aparecer pra quem assiste.";
-        StatusText.Text = "⚠ " + message;
+        var message = $"{reason} Tente janela sem bordas ou mude o método de captura nas opções.";
+        Diagnose(reason);
+        StatusText.Text = message;
         ShowToast(message, "");
         ShowTrayBalloon(message);
     }
 
-    /// <summary>Nome do programa (que não seja este) cuja janela em primeiro plano cobre o
-    /// monitor inteiro; null se não houver.</summary>
-    private static string? FullscreenForegroundApp()
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInputInfo { public uint Size, Time; }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LastInputInfo info);
+
+    private static bool FullscreenForegroundApp(IntPtr? selected)
     {
         var window = GetForegroundWindow();
-        if (window == IntPtr.Zero || !GetWindowRect(window, out var rect))
-        {
-            return null;
-        }
-
+        if (window == IntPtr.Zero || window == GetShellWindow() || !GetWindowRect(window, out var rect))
+            return false;
         GetWindowThreadProcessId(window, out var processId);
-        if (processId == 0 || processId == Environment.ProcessId)
-        {
-            return null;
-        }
+        if (processId == 0 || processId == Environment.ProcessId) return false;
 
+        var monitor = MonitorFromWindow(window, 2);
+        if (selected is not null && selected != monitor) return false;
         var info = new MonitorInfoNative { Size = Marshal.SizeOf<MonitorInfoNative>() };
-        if (!GetMonitorInfo(MonitorFromWindow(window, 2 /* MONITOR_DEFAULTTONEAREST */), ref info))
-        {
-            return null;
-        }
-
-        var covers = rect.Left <= info.Monitor.Left && rect.Top <= info.Monitor.Top
-                     && rect.Right >= info.Monitor.Right && rect.Bottom >= info.Monitor.Bottom;
-        if (!covers)
-        {
-            return null;
-        }
-
-        try
-        {
-            using var process = Process.GetProcessById((int)processId);
-
-            // A área de trabalho e a barra de tarefas também "cobrem o monitor".
-            return process.ProcessName.Equals("explorer", StringComparison.OrdinalIgnoreCase)
-                ? null
-                : process.ProcessName;
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
-        {
-            return null; // o processo fechou entre uma chamada e outra
-        }
+        return GetMonitorInfo(monitor, ref info) &&
+               rect.Left <= info.Monitor.Left && rect.Top <= info.Monitor.Top &&
+               rect.Right >= info.Monitor.Right && rect.Bottom >= info.Monitor.Bottom;
     }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect

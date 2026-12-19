@@ -381,7 +381,7 @@ public sealed class RegionPickerWindow : Window
     /// de DPI da thread durante a chamada faz as duas funções falarem em pixels físicos de
     /// verdade, seja qual for o modo do app.
     /// </summary>
-    private static void RunWithPhysicalCoordinates(Action action)
+    internal static void RunWithPhysicalCoordinates(Action action)
     {
         var previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         try

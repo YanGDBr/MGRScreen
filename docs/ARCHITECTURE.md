@@ -127,9 +127,8 @@ Quatro problemas reportados em uso real e o que foi feito em cada um:
   - **Encoder de hardware que falha**: se o ffmpeg morre (ex: NVENC listado mas indisponível), o
     sintoma pro resto da sala era só "tela preta". Agora o processo é monitorado e cai
     automaticamente pra `libx264` (CPU).
-  - **Jogo em tela cheia exclusiva**: o Windows não deixa a WGC capturar — vêm frames pretos.
-    Não há como resolver por código; agora o app **detecta** (amostra ~400 pixels por segundo) e
-    avisa quem está compartilhando pra trocar para "tela cheia sem bordas".
+  - **Jogo em tela cheia** pode gerar imagens pretas ou congeladas em WGC. Para monitores e
+    regiões, o modo automático tenta também DXGI Desktop Duplication e GDI.
   - **Cabeçalhos H.264 pra quem entra depois**: adicionado `-bsf:v dump_extra=freq=keyframe` e GOP
     de 1s, pra que quem chega no meio da transmissão consiga "engatar" rápido. Medido: primeiro
     frame em <1s tanto com NVENC quanto com libx264. (Nos testes daqui o stream já se recuperava
@@ -713,14 +712,27 @@ Detalhe que faz isso funcionar: os handlers de saída (`EncodedChunkReady`, áud
 ffmpeg avisa no stderr e decodifica em software — não precisa de detecção prévia nem de caminho de
 fallback nosso. Medido aqui (720p60, ponta a ponta): 89 ms em software contra 60 ms com hardware.
 
-### "Compartilhar de novo"
+### Métodos de captura no Windows
 
-O WGC **não expõe o HMONITOR** do que o usuário escolheu no seletor. Pra saber qual monitor foi,
-comparo o tamanho do alvo com o dos monitores conectados: se exatamente um bate, guardo o nome de
-dispositivo dele e ofereço "compartilhar de novo" (via `GraphicsCaptureItem.CreateForMonitor`, sem
-seletor). Se dois monitores tiverem a mesma resolução, ou se foi uma janela, não guardo nada —
-compartilhar a tela errada seria pior que abrir o seletor. Janela não tem identificador estável
-entre execuções do app, então não dá pra oferecer nesse caso.
+Em **Compartilhar tela**, escolha diretamente o monitor onde está o jogo. O botão de opções
+ao lado de **Compartilhar tela** e **Parar** permite trocar o método durante a transmissão.
+A troca reinicia o vídeo, mantém a sala e o áudio e reaplica o recorte escolhido.
+
+- **Automático** começa em WGC, tenta DXGI e por último GDI. Avança se a captura falhar,
+  se o primeiro quadro demorar oito segundos ou se detectar uma provável falha em tela cheia.
+  A detecção exige atividade do usuário e imagem preta por cinco segundos ou inalterada por
+  sete. Uma cena parada pode gerar um falso positivo. Escolha um método fixo para evitar isso.
+- **WGC** usa Windows Graphics Capture. O seletor nativo fica restrito a esse método porque
+  uma janela pode ocupar exatamente o tamanho da tela. Só um monitor inteiro escolhido
+  diretamente no app fica salvo para **Compartilhar de novo**.
+- **DXGI Desktop Duplication** usa o adaptador do monitor selecionado e tenta recriar a sessão
+  ao mudar o modo de vídeo. Monitores girados exigem WGC ou GDI. Se o driver fornecer o cursor
+  separadamente, ele pode não aparecer na transmissão DXGI.
+- **GDI** copia pela CPU e limita o vídeo a 720p e 30 fps.
+
+Para verificar a duplicação em um desktop interativo do Windows, execute
+`dotnet run --project tests/MGRScreen.ProtocolSmoke -c Release -- --dxgi`.
+O teste lê um recorte de 64 × 48 pixels do monitor principal em memória, sem abrir sala ou gravar imagens.
 
 ### Aviso de congestionamento pros dois lados
 

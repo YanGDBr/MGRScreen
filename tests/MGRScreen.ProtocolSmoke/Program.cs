@@ -4,9 +4,17 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Channels;
+using MGRScreen.Core.Capture;
 using MGRScreen.Core.Encoding;
 using MGRScreen.Core.Models;
 using MGRScreen.Core.Networking;
+
+if (args.Contains("--dxgi"))
+{
+    CaptureChecks();
+    await TestDesktopDuplication();
+    return;
+}
 
 var serve = args.Contains("--serve");
 var options = args.Where(arg => arg != "--serve").ToArray();
@@ -24,6 +32,7 @@ using var server = new RoomServer("host", controlPort, mediaPort);
 server.Start(announceOnTailscale: false);
 if (!serve)
 {
+    CaptureChecks();
     var (discovery, discoveryJson) = await Exchange(controlPort, new RoomEnvelope { Kind = RoomMessageKind.Discover });
     Check(discovery.Kind == RoomMessageKind.DiscoverReply && discovery.Nickname == "host" &&
         discovery.MediaPort == mediaPort && discovery.ParticipantCount == 0, "Descoberta TCP inválida.");
@@ -42,6 +51,72 @@ if (!serve)
     await StaticScreen();
 }
 using var publisher = new RoomClient();
+
+// Teste local opcional. Não abre sala, grava nem envia imagens.
+static async Task TestDesktopDuplication()
+{
+    var monitor = MonitorEnumerator.GetMonitors().First(m => m.IsPrimary);
+    using var service = new ScreenCaptureService { CropRegion = (12, 16, 64, 48), TargetFps = 60 };
+    foreach (bool cpu in new[] { false, true })
+    {
+        var ready = new TaskCompletionSource<FramePixelFormat>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnFrame(CapturedFrame f)
+        {
+            if (f.Width != 64 || f.Height != 48 || f.Data.Length != FrameLayout.ByteCount(f.Format, 64, 48))
+                ready.TrySetException(new Exception("DXGI entregou uma imagem fora da região."));
+            else ready.TrySetResult(f.Format);
+        }
+        void OnError(string reason) => ready.TrySetException(new Exception(reason));
+        service.UseCpuConversion = cpu;
+        service.FrameCaptured += OnFrame;
+        service.Failed += OnError;
+        service.StartDesktopDuplication(monitor);
+        var format = await ready.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        service.Stop();
+        service.FrameCaptured -= OnFrame;
+        service.Failed -= OnError;
+        Check(!cpu || format == FramePixelFormat.Bgra, "O modo CPU não entregou BGRA.");
+        Console.WriteLine($"DXGI 64x48, CPU = {cpu}, formato = {format} OK.");
+    }
+}
+
+static void CaptureChecks()
+{
+    var monitor = new MonitorInfo((IntPtr)1, "DISPLAY1", 1920, 1080, true);
+    var region = new CaptureTarget(monitor, (20, 30, 320, 180));
+    const CaptureMethod auto = CaptureMethod.Automatic;
+    foreach (var target in new[] { region, new CaptureTarget(monitor) })
+    {
+        Check(target.First(auto) == CaptureMethod.Wgc &&
+              target.Next(auto, CaptureMethod.Wgc) == CaptureMethod.Dxgi &&
+              target.Next(auto, CaptureMethod.Dxgi) == CaptureMethod.Gdi &&
+              target.Next(auto, CaptureMethod.Gdi) is null, "Ordem incorreta na troca de captura.");
+        foreach (var mode in new[] { CaptureMethod.Wgc, CaptureMethod.Dxgi, CaptureMethod.Gdi })
+            Check(target.First(mode) == mode && target.Next(mode, mode) is null, "O modo fixo trocou de método.");
+    }
+    var picker = new CaptureTarget(null);
+    foreach (var mode in Enum.GetValues<CaptureMethod>())
+        Check(picker.First(mode) == CaptureMethod.Wgc && picker.Next(mode, CaptureMethod.Wgc) is null,
+            "O seletor do Windows permitiu abrir o monitor inteiro.");
+
+    var health = new CaptureHealth();
+    var frame = new CapturedFrame { Width = 16, Height = 16, Data = new byte[1024] };
+    Array.Fill(frame.Data, (byte)150);
+    health.Observe(frame, 1000);
+    Check(health.Check(12000, false, true) is null && health.Check(13000, true, false) is null &&
+          health.Check(20000, true, false) is null, "Área estática sem atividade gerou uma troca.");
+    Check(health.Check(21000, true, true) is null && health.Check(22000, true, true) is not null &&
+          health.Check(23000, true, true) is null, "Falha ao detectar o congelamento uma única vez.");
+    frame.Data[0]++;
+    health.Observe(frame, 24000);
+    Check(health.Check(24000, true, true) is null, "O movimento não reiniciou a detecção.");
+    var black = new CapturedFrame { Width = 16, Height = 16, Data = new byte[384], Format = FramePixelFormat.Nv12 };
+    Array.Fill(black.Data, (byte)16);
+    health.Observe(black, 25000);
+    Check(health.Check(26000, true, true) is null && health.Check(29000, true, true) is null &&
+          health.Check(30000, true, true) is not null, "Falha ao distinguir uma transição de uma tela preta.");
+    Console.WriteLine("Captura automática, manual, privacidade e detecção de falhas OK.");
+}
 if (await publisher.ConnectAsync("127.0.0.1", controlPort, mediaPort, "publisher") is { } rejection)
     throw new Exception(rejection);
 

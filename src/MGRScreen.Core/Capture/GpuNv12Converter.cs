@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+using System.Numerics;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -20,7 +20,7 @@ internal sealed class GpuNv12Converter : IDisposable
     private const string Source = """
         Texture2D src : register(t0);
         SamplerState smp : register(s0);
-        cbuffer Params : register(b0) { float2 uvScale; float2 tap; float2 uvOffset; float2 unused; };
+        cbuffer Params : register(b0) { float2 tap; };
 
         struct VsOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -29,7 +29,7 @@ internal sealed class GpuNv12Converter : IDisposable
             VsOut o;
             float2 t = float2((id << 1) & 2, id & 2);
             o.pos = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
-            o.uv = uvOffset + t * uvScale;
+            o.uv = t;
             return o;
         }
 
@@ -55,12 +55,6 @@ internal sealed class GpuNv12Converter : IDisposable
                           dot(c, float3(0.43922, -0.36779, -0.07143))) + 0.50196;
         }
         """;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Params
-    {
-        public float UvScaleX, UvScaleY, TapX, TapY, OffsetX, OffsetY, Unused0, Unused1;
-    }
 
     private readonly ID3D11Device _device;
     private readonly ID3D11DeviceContext _context;
@@ -91,7 +85,7 @@ internal sealed class GpuNv12Converter : IDisposable
         _sampler = device.CreateSamplerState(new SamplerDescription(
             Filter.MinMagMipLinear, TextureAddressMode.Clamp, TextureAddressMode.Clamp, TextureAddressMode.Clamp));
         _rasterizer = device.CreateRasterizerState(new RasterizerDescription(CullMode.None, FillMode.Solid));
-        _params = device.CreateBuffer(new BufferDescription(32, BindFlags.ConstantBuffer));
+        _params = device.CreateBuffer(new BufferDescription(16, BindFlags.ConstantBuffer));
     }
 
     /// <summary>
@@ -105,17 +99,19 @@ internal sealed class GpuNv12Converter : IDisposable
 
         var description = source.Description;
         var texture = source;
-        if ((description.BindFlags & BindFlags.ShaderResource) == 0)
+        if ((description.BindFlags & BindFlags.ShaderResource) == 0 ||
+            contentWidth != description.Width || contentHeight != description.Height)
         {
-            // A textura da captura não pode ser amostrada direto: copia (na GPU) pra uma que pode.
+            // Isole o recorte antes da filtragem bilinear. Mesmo as amostras dos pixels
+            // das bordas precisam ficar estritamente dentro da região autorizada.
             var mine = _sampleable?.Description;
-            if (mine is null || mine.Value.Width != description.Width || mine.Value.Height != description.Height)
+            if (mine is null || mine.Value.Width != contentWidth || mine.Value.Height != contentHeight)
             {
                 _sampleable?.Dispose();
                 _sampleable = _device.CreateTexture2D(new Texture2DDescription
                 {
-                    Width = description.Width,
-                    Height = description.Height,
+                    Width = (uint)contentWidth,
+                    Height = (uint)contentHeight,
                     MipLevels = 1,
                     ArraySize = 1,
                     Format = description.Format,
@@ -125,29 +121,26 @@ internal sealed class GpuNv12Converter : IDisposable
                 });
             }
 
-            _context.CopyResource(_sampleable!, source);
+            var box = new Vortice.Mathematics.Box(contentX, contentY, 0,
+                contentX + contentWidth, contentY + contentHeight, 1);
+            _context.CopySubresourceRegion(_sampleable!, 0, 0, 0, 0, source, 0, box);
             texture = _sampleable!;
         }
 
         using var view = _device.CreateShaderResourceView(texture);
 
-        var scaleX = contentWidth / (float)description.Width;
-        var scaleY = contentHeight / (float)description.Height;
-        var offsetX = contentX / (float)description.Width;
-        var offsetY = contentY / (float)description.Height;
         var reducing = width < contentWidth || height < contentHeight;
 
         _context.IASetInputLayout(null);
         _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
         _context.VSSetShader(_vertexShader);
-        _context.VSSetConstantBuffer(0, _params);
         _context.RSSetState(_rasterizer);
         _context.PSSetConstantBuffer(0, _params);
         _context.PSSetSampler(0, _sampler);
         _context.PSSetShaderResource(0, view);
 
-        Draw(_lumaShader, _lumaView!, width, height, scaleX, scaleY, offsetX, offsetY, reducing);
-        Draw(_chromaShader, _chromaView!, width / 2, height / 2, scaleX, scaleY, offsetX, offsetY, reducing);
+        Draw(_lumaShader, _lumaView!, width, height, reducing);
+        Draw(_chromaShader, _chromaView!, width / 2, height / 2, reducing);
 
         _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
         _context.PSSetShaderResource(0, null!);
@@ -162,18 +155,9 @@ internal sealed class GpuNv12Converter : IDisposable
         }
     }
 
-    private void Draw(ID3D11PixelShader shader, ID3D11RenderTargetView target, int width, int height,
-        float scaleX, float scaleY, float offsetX, float offsetY, bool reducing)
+    private void Draw(ID3D11PixelShader shader, ID3D11RenderTargetView target, int width, int height, bool reducing)
     {
-        var parameters = new Params
-        {
-            UvScaleX = scaleX,
-            UvScaleY = scaleY,
-            TapX = reducing ? 0.25f * scaleX / width : 0,
-            TapY = reducing ? 0.25f * scaleY / height : 0,
-            OffsetX = offsetX,
-            OffsetY = offsetY,
-        };
+        var parameters = reducing ? new Vector4(0.25f / width, 0.25f / height, 0, 0) : Vector4.Zero;
         _context.UpdateSubresource(in parameters, _params);
         _context.PSSetShader(shader);
         _context.OMSetRenderTargets(target);

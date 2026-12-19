@@ -1,10 +1,7 @@
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
-using System.Windows;
-using System.Windows.Controls;
 using MGRScreen.Core.Capture;
-using Screen = System.Windows.Forms.Screen;
 
 namespace MGRScreen.App.Views;
 
@@ -13,47 +10,27 @@ public partial class RoomWindow
     private CancellationTokenSource? _compatibilityCapture;
     private readonly object _compatibilityLock = new();
 
-    // Sempre exige uma escolha explícita. Uma falha ao compartilhar uma janela ou região
-    // nunca pode transformar aquela escolha em permissão para transmitir o monitor inteiro.
-    private void PopulateCompatibilityMonitors()
-    {
-        CompatibilityMonitors.Children.Clear();
-        CompatibilityOptions.Visibility = ShareButton.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
-        if (!ShareButton.IsEnabled) return;
-
-        foreach (var screen in Screen.AllScreens)
-        {
-            var name = screen.DeviceName.Split('\\').Last();
-            var button = new Button
-            {
-                Content = $"Compartilhar {name} ({screen.Bounds.Width}×{screen.Bounds.Height})",
-                ToolTip = screen.Primary ? "Monitor principal inteiro" : "Monitor inteiro",
-                Style = (Style)FindResource("SecondaryButtonStyle"),
-                Margin = new Thickness(0, 4, 0, 0),
-            };
-            button.Click += async (_, _) =>
-            {
-                StreamOptionsPopup.IsOpen = false;
-                if (!ShareButton.IsEnabled) return;
-                await StartCaptureAsync(() =>
-                {
-                    _compatibilityCapture = new CancellationTokenSource();
-                    QualityCombo.IsEnabled = false;
-                    QualityCombo.SelectedIndex = 3;
-                    var token = _compatibilityCapture.Token;
-                    _ = Task.Run(() => CaptureMonitorAsync(screen, token));
-                    return Task.FromResult(true);
-                });
-            };
-            CompatibilityMonitors.Children.Add(button);
-        }
-    }
-
-    private async Task CaptureMonitorAsync(Screen screen, CancellationToken token)
+    private async Task CaptureMonitorAsync(CaptureTarget target, CancellationToken token)
     {
         try
         {
-            var bounds = screen.Bounds;
+            var monitor = target.Monitor!;
+            Rectangle DisplayBounds()
+            {
+                var info = new MonitorInfoNative { Size = Marshal.SizeOf<MonitorInfoNative>() };
+                if (!GetMonitorInfo(monitor.Handle, ref info))
+                    throw new InvalidOperationException("O monitor não está disponível.");
+                var rect = info.Monitor;
+                return Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            }
+
+            var display = Rectangle.Empty;
+            RegionPickerWindow.RunWithPhysicalCoordinates(() => display = DisplayBounds());
+            var bounds = target.Region is { } r
+                ? new Rectangle(display.X + r.X, display.Y + r.Y, r.Width, r.Height)
+                : display;
+            if (!display.Contains(bounds))
+                throw new InvalidOperationException("A região saiu dos limites do monitor.");
             var size = bounds.Size;
             var pixels = new byte[checked(size.Width * size.Height * 4)];
             using var bitmap = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppRgb);
@@ -61,10 +38,13 @@ public partial class RoomWindow
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1d / 30));
             while (await timer.WaitForNextTickAsync(token))
             {
-                if (!Screen.AllScreens.Any(s => s.DeviceName == screen.DeviceName && s.Bounds == bounds))
-                    throw new InvalidOperationException("O monitor mudou. Selecione novamente.");
-
-                graphics.CopyFromScreen(bounds.Location, System.Drawing.Point.Empty, size);
+                // O recorte do seletor é em pixels físicos, inclusive em monitores com DPI diferente.
+                RegionPickerWindow.RunWithPhysicalCoordinates(() =>
+                {
+                    if (DisplayBounds() != display)
+                        throw new InvalidOperationException("O monitor mudou. Selecione novamente.");
+                    graphics.CopyFromScreen(bounds.Location, System.Drawing.Point.Empty, size);
+                });
                 var data = bitmap.LockBits(new Rectangle(System.Drawing.Point.Empty, size),
                     ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
                 try
@@ -91,7 +71,7 @@ public partial class RoomWindow
             await Dispatcher.InvokeAsync(() =>
             {
                 if (!token.IsCancellationRequested)
-                    FailSharing($"Falha na captura em modo compatível. {ex.Message}");
+                    _ = RecoverCaptureAsync($"Falha na captura em modo compatível. {ex.Message}");
             });
         }
     }

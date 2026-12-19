@@ -17,7 +17,7 @@ internal static class Direct3D11Helpers
     [DllImport("d3d11.dll", EntryPoint = "CreateDirect3D11DeviceFromDXGIDevice", SetLastError = true)]
     private static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);
 
-    public static ID3D11Device CreateD3DDevice()
+    public static ID3D11Device CreateD3DDevice(IDXGIAdapter? adapter = null)
     {
         FeatureLevel[] levels =
         {
@@ -30,8 +30,8 @@ internal static class Direct3D11Helpers
         // BgraSupport é obrigatório: WGC entrega os frames em B8G8R8A8, e sem essa flag o
         // device D3D11 recusa criar/usar texturas nesse formato.
         var result = D3D11.D3D11CreateDevice(
-            null,
-            DriverType.Hardware,
+            adapter,
+            adapter is null ? DriverType.Hardware : DriverType.Unknown,
             DeviceCreationFlags.BgraSupport,
             levels,
             out ID3D11Device? device);
